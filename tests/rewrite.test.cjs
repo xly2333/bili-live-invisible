@@ -1,7 +1,8 @@
 /**
- * bili-live-invisible 语义测试（28 条，vm 沙箱内真实执行脚本）。
+ * bili-live-invisible 语义测试（35 条，vm 沙箱内真实执行脚本）。
  * 覆盖：R1/R2/R3 改写语义、fetch/XHR/sendBeacon/WebSocket 四通道、
- *       弹幕协议二进制帧、Request 对象 body、拦截优先交互。
+ *       弹幕协议二进制帧、Request/URL 对象输入、域名白名单隔离、
+ *       XHR responseType 兼容、JSON 快速预检与拦截优先交互。
  *
  * 运行：node tests/rewrite.test.cjs
  * 注：用例中的 uid/roomid 均为占位假值。
@@ -14,11 +15,10 @@ const vm = require('vm');
 const SCRIPT = path.resolve(__dirname, '..', 'bili-live-invisible.user.js');
 const src = fs.readFileSync(SCRIPT, 'utf8');
 
-// 占位假值（勿填真实账号信息）
 const UID = 10001;
 const ROOM = 1024;
-const SAFE = 'https://api.live.bilibili.com/xlive/web-room/v1/dM/group';      // 不被上报规则命中的载体
-const BLOCKED = 'https://data.bilivideo.com/log/web/te9Kl';                    // 被上报规则命中的载体
+const SAFE = 'https://api.live.bilibili.com/xlive/web-room/v1/dM/group';
+const BLOCKED = 'https://data.bilivideo.com/log/web/te9Kl';
 
 const seen = [];
 
@@ -39,9 +39,12 @@ function makeSandbox() {
     clone() { const s = this; return { text: async () => (s._body == null ? '' : String(s._body)) }; }
   }
   class FakeXHR {
+    constructor() { this.responseType = ''; this._events = []; }
     open(m, u) { this.__u = u; }
     send(b) { seen.push({ via: 'xhr', url: this.__u, body: b }); }
-    addEventListener() {} dispatchEvent() {} setRequestHeader() {}
+    addEventListener() {}
+    dispatchEvent(ev) { this._events.push(ev && ev.type); }
+    setRequestHeader() {}
   }
   class FakeWS {
     constructor(url) { this.url = url; this.__sent = []; }
@@ -63,7 +66,9 @@ function makeSandbox() {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   sandbox.window.fetch = function (input, init) {
-    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const url = typeof input === 'string' ? input
+      : (input instanceof URL) ? input.href
+        : (input && input.url) || '';
     const body = (init && init.body !== undefined) ? init.body
       : (input && typeof input === 'object' && input._body !== undefined) ? input._body
         : undefined;
@@ -87,8 +92,8 @@ function danmuFrame(withGroup) {
   dv.setUint32(0, frame.length, false);
   dv.setUint16(4, 16, false);
   dv.setUint16(6, 1, false);
-  dv.setUint32(8, 7, false);   // AUTH op
-  dv.setUint32(12, 1, false);  // seq
+  dv.setUint32(8, 7, false);
+  dv.setUint32(12, 1, false);
   frame.set(bodyBytes, 16);
   return frame;
 }
@@ -96,17 +101,17 @@ function danmuFrame(withGroup) {
 const CASES = [
   // ══ R1 ══
   { id: 'R1-is_anchor', expect: 'R1 删 access_key（is_anchor 触发）',
-    run: () => sandbox.fetch(`https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=${ROOM}&is_anchor=1&access_key=SECRET_TOKEN_ABC`),
+    run: () => sandbox.fetch(`https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=${ROOM}&is_anchor=1&access_key=MOCK_AK_1`),
     check: (r) => !/access_key/.test(r.url) && /is_anchor=1/.test(r.url) },
   { id: 'R1-hb', expect: 'R1 删 access_key（hb 触发）',
-    run: () => sandbox.fetch(`https://api.live.bilibili.com/xlive/heartbeat?hb=1&access_key=SECRET_TOKEN_ABC&room_id=1`),
+    run: () => sandbox.fetch(`https://api.live.bilibili.com/xlive/heartbeat?hb=1&access_key=MOCK_AK_1&room_id=1`),
     check: (r) => !/access_key/.test(r.url) },
   { id: 'R1-heart_beat-body', expect: 'R1 删 access_key（heart_beat 触发·body）',
-    run: () => sandbox.fetch('https://api.live.bilibili.com/xlive/foo', { method: 'POST', body: JSON.stringify({ heart_beat: 1, access_key: 'SECRET_TOKEN_ABC', room_id: 1 }) }),
+    run: () => sandbox.fetch('https://api.live.bilibili.com/xlive/foo', { method: 'POST', body: JSON.stringify({ heart_beat: 1, access_key: 'MOCK_AK_1', room_id: 1 }) }),
     check: (r) => !/access_key/.test(String(r.body)) },
   { id: 'R1-negative', expect: '无触发键 → access_key 保留',
-    run: () => sandbox.fetch(`https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=${ROOM}&access_key=SECRET_TOKEN_ABC`),
-    check: (r) => /access_key=SECRET_TOKEN_ABC/.test(r.url) },
+    run: () => sandbox.fetch(`https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=${ROOM}&access_key=MOCK_AK_1`),
+    check: (r) => /access_key=MOCK_AK_1/.test(r.url) },
 
   // ══ R2 ══
   { id: 'R2-query', expect: 'R2 room_id→273022（query 载体）',
@@ -226,6 +231,44 @@ const CASES = [
   { id: 'BODY-urlsearchparams', expect: 'URLSearchParams 实例 body：uid→0（就地改写）',
     run: () => sandbox.fetch(SAFE, { method: 'POST', body: new sandbox.URLSearchParams('uid=99999&group=1') }),
     check: (r) => String(r.body) === 'uid=0&group=1' },
+
+  // ══ v2.2.0：域名白名单隔离、URL 对象输入、XHR responseType 保护、JSON 快速预检 ══
+  { id: 'DOMAIN-third-party-url', expect: '第三方域名 URL：不执行身份字段改写',
+    run: () => sandbox.fetch(`https://thirdparty.example.org/api?room_id=${ROOM}&not_mock_enter_effect=1&uid=${UID}&group=1`),
+    check: (r) => /room_id=1024/.test(r.url) && /uid=10001/.test(r.url) },
+  { id: 'DOMAIN-third-party-body', expect: '第三方域名 POST JSON：body 原样放行',
+    run: () => sandbox.fetch('https://thirdparty.example.org/api', { method: 'POST', body: JSON.stringify({ uid: UID, group: 1 }) }),
+    check: (r) => /"uid":10001/.test(String(r.body)) },
+  { id: 'DOMAIN-third-party-req', expect: '第三方域名 Request 实例 POST JSON：body 原样放行',
+    run: () => sandbox.fetch(new sandbox.Request('https://thirdparty.example.org/api', { method: 'POST', body: JSON.stringify({ uid: UID, group: 1 }) })),
+    check: (r) => /"uid":10001/.test(String(r.body)) },
+  { id: 'DOMAIN-third-party-ws', expect: '第三方域名 WebSocket：帧原样放行',
+    run: () => {
+      const ws = new sandbox.WebSocket('wss://echo.example.org/ws');
+      const raw = JSON.stringify({ uid: UID, group: 'x' });
+      ws.send(raw);
+      return { url: 'wss://echo.example.org/ws', body: ws.__sent[0] };
+    },
+    check: (r) => /"uid":10001/.test(String(r.body)) },
+  { id: 'INPUT-fetch-url-obj', expect: 'fetch(new URL(...))：URL 与 body 同时改写',
+    run: () => sandbox.fetch(new sandbox.URL(`https://api.live.bilibili.com/xlive/x?room_id=${ROOM}&not_mock_enter_effect=1`), { method: 'POST', body: JSON.stringify({ uid: UID, group: 1 }) }),
+    check: (r) => /room_id=273022/.test(r.url) && /"uid":0/.test(String(r.body)) },
+  { id: 'XHR-blocked-json-type', expect: '被拦 XHR 设 responseType="json" 时返回已解析对象且不写 responseText',
+    run: async () => {
+      const x = new sandbox.XMLHttpRequest();
+      x.responseType = 'json';
+      x.open('POST', BLOCKED);
+      x.send('{}');
+      await new Promise((r) => setTimeout(r, 15));
+      return { url: BLOCKED, body: JSON.stringify(x.response), hasRespText: Object.prototype.hasOwnProperty.call(x, 'responseText'), status: x.status };
+    },
+    check: (r) => r.status === 200 && r.body === '{"code":0}' && r.hasRespText === false },
+  { id: 'JSON-precheck-skip', expect: '无关大 JSON 触发快速预检跳过，原字符串零改写透传',
+    run: () => {
+      const big = JSON.stringify({ alpha: 'x'.repeat(2048), beta: [1, 2, 3] });
+      return sandbox.fetch(SAFE, { method: 'POST', body: big }).then(() => ({ url: SAFE, body: seen[seen.length - 1].body, expected: big }));
+    },
+    check: (r) => r.body === r.expected },
 ];
 
 (async () => {
@@ -241,6 +284,8 @@ const CASES = [
         if (res && typeof res.text === 'function') {
           const t = await res.text();
           if (t === '{"code":0}' && seen.length === 0) blocked = true;
+        } else if (res && typeof res === 'object' && 'url' in res) {
+          explicit = res;
         }
       } else if (ret && typeof ret === 'object' && 'url' in ret) {
         explicit = ret;
@@ -264,7 +309,7 @@ const CASES = [
   const pass = results.filter((r) => r.ok).length;
   console.log(`\n=== bili-live-invisible 语义实测: ${pass}/${results.length} 通过 ===\n`);
   for (const r of results) {
-    console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.id.padEnd(22)} ${r.expect}`);
+    console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.id.padEnd(24)} ${r.expect}`);
     if (!r.ok) {
       console.log('      url :', r.gotUrl);
       console.log('      body:', r.gotBody);

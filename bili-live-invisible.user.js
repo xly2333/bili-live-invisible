@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live 隐身观看（含身份字段改写）
 // @namespace    local.bili.live.invisible
-// @version      2.1.0
+// @version      2.2.0
 // @description  屏蔽上报请求 + 按参考模块语义改写 access_key / room_id / uid
 // @author       xly2333
 // @license      MIT
@@ -17,17 +17,11 @@
  *   [R2] 集合含 not_mock_enter_effect         → replace("room_id", "273022")  仅当键存在
  *   [R3] 集合含 uid 且含 group                → uid := 0
  *
- * APK 里 R1/R2 挂在 addCommonParam(Map)，R3 挂在 fastjson JSONObject.put；
- * 网页端没有这两个函数，等价落点是「所有出站请求的 query + body」，
- * 以及 WebSocket 的鉴权/心跳帧。
- *
- * ── v2.1.0 变更 ──
- *  1. WebSocket 支持 ArrayBuffer / TypedArray 帧（弹幕协议实际是二进制帧），
- *     包头总长按 UTF-8 字节重算，操作码/序列原样保留；移除 v2.0.0 的死代码。
- *  2. fetch 的 Request 对象：POST/PUT 的 JSON body 现在会真正被改写
- *     （v2.0.0 只改 URL）；非 JSON 形态（二进制等）不碰，防止有损解码毁包。
- *  3. 四个通道全部加兜底安全网：改写逻辑内部异常时回落原生行为，绝不弄挂页面。
- *  4. 移除多余的 @match api.live.bilibili.com（拦截发生在页面上下文，无需匹配 API 域）。
+ * ── v2.2.0 变更（对齐 Bilibili-Evolved PR #5918 组件版加固）──
+ *  1. 新增 B 站自有域名白名单（*.bilibili.com / *.bilivideo.com），第三方域名请求与 WS 原样放行。
+ *  2. JSON 文本改写新增正则快速预检（REWRITE_KEY_RE），无关大包免 JSON.parse 开销。
+ *  3. fetch 完整兼容 URL 实例输入（fetch(new URL(...))），且 Request 异步分支同样遵守域名白名单。
+ *  4. 被拦截的 XHR 伪造响应按 responseType（json / arraybuffer / text）返回匹配类型，避免类型异常。
  */
 
 (function () {
@@ -43,22 +37,30 @@
     rewriteRoomId: true,      // R2
     rewriteUid: true,         // R3
     rewriteWebSocket: true,   // 同时作用于 WS 帧
+    domainWhitelist: true,    // 仅对 B 站自有域名执行身份字段改写
     // 调试
     debug: false,
   };
 
-  // R2 的目标房间号（与参考模块一致）
   const TARGET_ROOM_ID = '273022';
-
-  // ── R1 触发键 ──────────────────────────────────────────────
   const R1_TRIGGERS = ['is_anchor', 'hb', 'heart_beat'];
-  // ── R2 触发键 ──────────────────────────────────────────────
   const R2_TRIGGER = 'not_mock_enter_effect';
-  // ── R3 触发键 ──────────────────────────────────────────────
   const R3_KEY = 'uid';
   const R3_GATE = 'group';
 
+  const BILI_HOST_RE = /(^|\.)bilibili\.com$|(^|\.)bilivideo\.com$/i;
+  const REWRITE_KEY_RE = /"(?:access_key|room_id|uid|group|is_anchor|hb|heart_beat|not_mock_enter_effect)"/;
+
   const log = (...a) => { if (CONFIG.debug) console.info('[bili-rewrite]', ...a); };
+
+  function isRewriteTarget(rawUrl) {
+    if (!CONFIG.domainWhitelist) return true;
+    try {
+      return BILI_HOST_RE.test(new URL(String(rawUrl), location.href).hostname);
+    } catch (_) {
+      return false;
+    }
+  }
 
   // ══════════════════════════════════════════════════════════
   // 通用：对「键值对集合」应用三处改写
@@ -67,7 +69,6 @@
   function applyRewrites({ has, del, set, tag }) {
     const hits = [];
 
-    // R1: 含 is_anchor / hb / heart_beat → 删 access_key
     if (CONFIG.rewriteAccessKey) {
       const trigger = R1_TRIGGERS.find((k) => has(k));
       if (trigger && has('access_key')) {
@@ -76,7 +77,6 @@
       }
     }
 
-    // R2: 含 not_mock_enter_effect → room_id = 273022（仅当 room_id 已存在）
     if (CONFIG.rewriteRoomId) {
       if (has(R2_TRIGGER) && has('room_id')) {
         set('room_id', TARGET_ROOM_ID);
@@ -84,7 +84,6 @@
       }
     }
 
-    // R3: uid 且集合含 group → uid = 0
     if (CONFIG.rewriteUid) {
       if (has(R3_KEY) && has(R3_GATE)) {
         set(R3_KEY, 0);
@@ -104,6 +103,7 @@
     if (!CONFIG.rewriteAccessKey && !CONFIG.rewriteRoomId && !CONFIG.rewriteUid) return rawUrl;
     let u;
     try { u = new URL(rawUrl, location.href); } catch (_) { return rawUrl; }
+    if (CONFIG.domainWhitelist && !BILI_HOST_RE.test(u.hostname)) return rawUrl;
     const sp = u.searchParams;
     if ([...sp.keys()].length === 0) return rawUrl;
 
@@ -122,6 +122,7 @@
   // ══════════════════════════════════════════════════════════
 
   function rewriteJsonText(text) {
+    if (typeof text !== 'string' || !REWRITE_KEY_RE.test(text)) return null;
     let obj;
     try { obj = JSON.parse(text); } catch (_) { return null; }
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
@@ -151,8 +152,8 @@
   }
 
   /** 返回改写后的 body；无需改写则返回 null */
-  function rewriteBody(body) {
-    if (body == null) return null;
+  function rewriteBody(body, url) {
+    if (body == null || (url !== undefined && !isRewriteTarget(url))) return null;
     if (typeof body === 'string') {
       return rewriteJsonText(body) || rewriteFormText(body);
     }
@@ -238,6 +239,9 @@
         if (typeof input === 'string') {
           url = input;
           body = init && init.body;
+        } else if (typeof URL !== 'undefined' && input instanceof URL) {
+          url = input.href;
+          body = init && init.body;
         } else if (input && typeof input === 'object') {
           url = input.url || '';
           isRequest = typeof Request !== 'undefined' && input instanceof Request;
@@ -247,22 +251,23 @@
         // 1) 拦截上报（优先于改写：被拦的请求整条丢弃）
         if (blockedRule(url)) return Promise.resolve(EMPTY_OK());
 
-        // 2) 改写
+        // 2) 域名白名单外直接原样放行
+        if (!isRewriteTarget(url)) return rawFetch.apply(this, arguments);
+
+        // 3) 改写
         const newUrl = rewriteUrl(url);
-        const newBody = rewriteBody(body);
+        const newBody = rewriteBody(body, url);
         const urlChanged = newUrl !== url;
         const bodyChanged = newBody !== null;
 
-        // Request 对象的 body 在对象自身上（init.body 通常为空），必须进入异步分支才检查得到
         if (!urlChanged && !bodyChanged && !isRequest) return rawFetch.apply(this, arguments);
 
-        // 3) Request 对象：异步读 body，只对 JSON 形态改写（防二进制被毁），其余原样放行
+        // 4) Request 对象：异步读 body，只对 JSON 形态改写（防二进制被毁），其余原样放行
         if (isRequest) {
           return (async () => {
             try {
               const method = String((input && input.method) || 'GET').toUpperCase();
 
-              // GET/HEAD：无 body，只需处理 URL 改写
               if (method === 'GET' || method === 'HEAD') {
                 if (!urlChanged) return rawFetch.call(this, input, init);
                 const req = new Request(newUrl, {
@@ -278,26 +283,23 @@
                 return rawFetch.call(this, req, init);
               }
 
-              // 有 body：读文本，仅 JSON 形态参与改写/重建
               let bodyText = null;
               let readFailed = false;
               try { bodyText = await input.clone().text(); }
               catch (_) { readFailed = true; }
-              if (readFailed) return rawFetch.call(this, input, init); // 无法安全重建，放行原始
+              if (readFailed) return rawFetch.call(this, input, init);
 
               const rewritten = bodyText ? rewriteJsonText(bodyText) : null;
               const isJsonText = !!bodyText && /^\s*[[{]/.test(bodyText);
 
-              // URL 没变且 body 无需改写 → 原样放行（不重建，零干扰）
               if (!urlChanged && rewritten === null) return rawFetch.call(this, input, init);
-              // URL 变了但 body 是非 JSON 形态 → 不重建（防二进制被有损解码毁掉），放行原始
               if (!isJsonText) return rawFetch.call(this, input, init);
 
               const req = new Request(newUrl, {
                 method: input.method,
                 headers: input.headers,
                 body: rewritten !== null ? rewritten : bodyText,
-                mode: input.mode,
+                mode: input.method ? input.mode : undefined,
                 credentials: input.credentials,
                 cache: input.cache,
                 redirect: input.redirect,
@@ -346,17 +348,28 @@
 
     XHR.prototype.send = function (body) {
       try {
-        if (blockedRule(this.__biliRawUrl || this.__biliUrl)) {
+        const rawUrl = this.__biliRawUrl || this.__biliUrl || '';
+        if (blockedRule(rawUrl)) {
           const xhr = this;
           setTimeout(() => {
             const text = '{"code":0}';
-            Object.defineProperties(xhr, {
+            const rt = xhr.responseType || '';
+            let responseVal = text;
+            if (rt === 'json') {
+              responseVal = { code: 0 };
+            } else if (rt === 'arraybuffer') {
+              responseVal = new ArrayBuffer(0);
+            }
+            const props = {
               readyState: { value: 4, configurable: true },
               status: { value: 200, configurable: true },
               statusText: { value: 'OK', configurable: true },
-              responseText: { value: text, configurable: true },
-              response: { value: text, configurable: true },
-            });
+              response: { value: responseVal, configurable: true },
+            };
+            if (rt === '' || rt === 'text') {
+              props.responseText = { value: text, configurable: true };
+            }
+            Object.defineProperties(xhr, props);
             xhr.dispatchEvent(new Event('readystatechange'));
             xhr.dispatchEvent(new Event('load'));
             xhr.dispatchEvent(new Event('loadend'));
@@ -365,7 +378,7 @@
         }
 
         let newBody = null;
-        try { newBody = rewriteBody(body); } catch (_) { newBody = null; }
+        try { newBody = rewriteBody(body, rawUrl); } catch (_) { newBody = null; }
         if (newBody === null) return rawSend.apply(this, arguments);
         const args = Array.prototype.slice.call(arguments);
         args[0] = newBody;
@@ -385,10 +398,11 @@
     const rawBeacon = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function (url, data) {
       try {
-        if (blockedRule(url)) return true;
-        const newUrl = rewriteUrl(url);
+        const rawUrl = String(url);
+        if (blockedRule(rawUrl)) return true;
+        const newUrl = rewriteUrl(rawUrl);
         let newBody = null;
-        try { newBody = rewriteBody(data); } catch (_) { newBody = null; }
+        try { newBody = rewriteBody(data, rawUrl); } catch (_) { newBody = null; }
         return rawBeacon(newUrl, newBody === null ? data : newBody);
       } catch (e) {
         log('beacon fallback', e && e.message);
@@ -399,16 +413,11 @@
 
   // ══════════════════════════════════════════════════════════
   // WebSocket：改写鉴权/心跳帧里的身份字段
-  //   ① 纯 JSON 字符串帧 → 返回改写后的字符串
-  //   ② 弹幕协议帧（16B 包头 + JSON）：ArrayBuffer / TypedArray /
-  //      二进制字符串都支持；改写后按 UTF-8 字节长度重写包头总长，
-  //      头长/版本/操作码/序列原样保留，输出 Uint8Array
   // ══════════════════════════════════════════════════════════
 
   if (CONFIG.rewriteWebSocket && window.WebSocket) {
     const RawWS = window.WebSocket;
 
-    // 二进制字符串 → 字节；含 >0xFF 码元则不是二进制字符串，返回 null
     const strToBytes = (s) => {
       const out = new Uint8Array(s.length);
       for (let i = 0; i < s.length; i++) {
@@ -419,42 +428,39 @@
       return out;
     };
 
-    const rewriteFrame = (data) => {
+    const rewriteFrame = (data, wsUrl) => {
+      if (!isRewriteTarget(wsUrl)) return null;
       try {
-        // ① 纯 JSON 字符串帧
         if (typeof data === 'string') {
           const asJson = rewriteJsonText(data);
           if (asJson !== null) return asJson;
         }
 
-        // ② 统一转字节视图
         let bytes = null;
         if (typeof data === 'string') {
           if (data.length > 16) bytes = strToBytes(data);
         } else if (data && typeof data.byteLength === 'number' && typeof data.slice === 'function') {
-          bytes = new Uint8Array(data);                     // ArrayBuffer
+          bytes = new Uint8Array(data);
         } else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(data)) {
-          bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength); // TypedArray
+          bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
         }
         if (!bytes || bytes.length <= 16) return null;
 
         const td = new TextDecoder('utf-8', { fatal: false });
         const enc = new TextEncoder();
 
-        // ③ 弹幕协议帧：偏移 16 起 JSON → 改写 + 重写包头总长（大端）
         const newBody = rewriteJsonText(td.decode(bytes.subarray(16)));
         if (newBody !== null) {
           const bodyBytes = enc.encode(newBody);
           const out = new Uint8Array(16 + bodyBytes.length);
-          out.set(bytes.subarray(0, 16));                   // 原包头整体保留
+          out.set(bytes.subarray(0, 16));
           const dv = new DataView(out.buffer);
-          dv.setUint32(0, out.length, false);               // 仅重写总长
+          dv.setUint32(0, out.length, false);
           out.set(bodyBytes, 16);
           log('ws danmu frame rewritten', newBody.slice(0, 80));
           return out;
         }
 
-        // ④ 整帧是 JSON 的字节形态
         const wholeNew = rewriteJsonText(td.decode(bytes));
         if (wholeNew !== null) return enc.encode(wholeNew);
         return null;
@@ -467,9 +473,10 @@
     const Wrapped = function (url, protocols) {
       const ws = protocols === undefined ? new RawWS(url) : new RawWS(url, protocols);
       const rawSend = ws.send.bind(ws);
+      const wsUrl = String(url);
       ws.send = function (data) {
         let next = null;
-        try { next = rewriteFrame(data); } catch (_) { next = null; }
+        try { next = rewriteFrame(data, wsUrl); } catch (_) { next = null; }
         return rawSend(next === null ? data : next);
       };
       return ws;
@@ -484,7 +491,7 @@
   // ══════════════════════════════════════════════════════════
 
   window.__BILI_INVISIBLE__ = {
-    version: '2.1.0',
+    version: '2.2.0',
     config: CONFIG,
     targetRoomId: TARGET_ROOM_ID,
     rules: RULES.map((r) => ({ name: r.name, tier: r.tier })),
@@ -492,7 +499,6 @@
       if (key in CONFIG) CONFIG[key] = value;
       return CONFIG;
     },
-    // 供测试/排查：手动改写一个对象
     rewriteObject(obj) {
       return applyRewrites({
         has: (k) => Object.prototype.hasOwnProperty.call(obj, k),

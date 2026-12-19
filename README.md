@@ -3,7 +3,7 @@
 B 站直播间网页脚本（Tampermonkey / Violentmonkey 用户脚本），两层能力：
 
 1. **上报拦截** —— 屏蔽统计/埋点/追踪请求。规则表基于 367 条真实抓包（HAR）逐条实测：**遥测 26/26 全拦，误伤 0**。
-2. **身份字段改写** —— 按 [BiliLiveInvisible](https://github.com/lzghzr/bilibili-live-invisible)（Xposed 模块）的语义，改写 `access_key` / `room_id` / `uid` 三个身份字段（R1/R2/R3），**28 条沙箱用例全过**。
+2. **身份字段改写** —— 按 [BiliLiveInvisible](https://github.com/lzghzr/bilibili-live-invisible)（Xposed 模块）的语义，改写 `access_key` / `room_id` / `uid` 三个身份字段（R1/R2/R3），**35 条沙箱用例全过**。
 
 > ⚠️ 仅供学习研究，使用即代表你自行承担账号风险。同一公开直播流不登录（无痕窗口）本就可看——本脚本只是把「游客化」自动化了，并非解锁受限内容。
 
@@ -77,11 +77,11 @@ __BILI_INVISIBLE__.set('debug', true);              // 打印拦截与改写日�
 node tests/rewrite.test.cjs
 ```
 
-28 条用例（沙箱内真实执行脚本，覆盖 R1/R2/R3 语义、四通道、二进制 WS 帧、Request body、拦截优先交互）。
+35 条用例（沙箱内真实执行脚本，覆盖 R1/R2/R3 语义、四通道、二进制 WS 帧、Request/URL 对象输入、B 站域名白名单隔离、XHR responseType 保护、JSON 快速预检与拦截优先交互）。
 
 ## Bilibili-Evolved 版
 
-- 插件源码（BE 官方仓库形态）：`bilibili-evolved-plugin/registry/lib/plugins/bili-live-invisible/`（`index.ts` + `interceptor.ts` + `index.md`）
+- 插件源码（BE 官方仓库形态）：`bilibili-evolved-plugin/registry/lib/components/live/bili-live-invisible/`（`index.ts` + `interceptor.ts` + `index.md`）
 - 可安装版：`bilibili-evolved-plugin/installable/bili-live-invisible.be-plugin.js` —— BE 设置面板 → 插件 → 安装插件，粘贴全文即可
 - 已向上游提交收录 PR（the1812/Bilibili-Evolved#5918）；⚠️ 插件在 BE 核心初始化后才安装拦截，BE 启动前的首屏请求无法覆盖，详见 `index.md`
 
