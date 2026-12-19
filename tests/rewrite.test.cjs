@@ -1,5 +1,5 @@
 /**
- * bili-live-invisible 语义测试（35 条，vm 沙箱内真实执行脚本）。
+ * bili-live-invisible 语义测试（41 条，vm 沙箱内真实执行脚本）。
  * 覆盖：R1/R2/R3 改写语义、fetch/XHR/sendBeacon/WebSocket 四通道、
  *       弹幕协议二进制帧、Request/URL 对象输入、域名白名单隔离、
  *       XHR responseType 兼容、JSON 快速预检与拦截优先交互。
@@ -269,6 +269,38 @@ const CASES = [
       return sandbox.fetch(SAFE, { method: 'POST', body: big }).then(() => ({ url: SAFE, body: seen[seen.length - 1].body, expected: big }));
     },
     check: (r) => r.body === r.expected },
+  // ══ v2.3.0 全量审计补强：协议相对 URL、Request+init.body 覆盖、Request 表单、被拦 XHR 响应头 ══
+  { id: 'BLOCK-proto-relative', expect: '协议相对地址 //data.bilibili.com/... 同样被拦截',
+    run: () => sandbox.fetch('//data.bilibili.com/v2/log/web?spm_id=333'),
+    check: (r) => r.__blocked === true },
+  { id: 'BLOCK-relative-tracker', expect: '相对路径 /xlive/open-interface/v2/tracker/... 同样被拦截',
+    run: () => sandbox.fetch('/xlive/open-interface/v2/tracker/conf'),
+    check: (r) => r.__blocked === true },
+  { id: 'REQ-init-body-override', expect: 'fetch(req, { body }) 覆盖场景：init.body 正常改写 uid→0',
+    run: () => sandbox.fetch(new sandbox.Request(SAFE, { method: 'POST' }), { method: 'POST', body: JSON.stringify({ uid: UID, group: 1 }) }),
+    check: (r) => /"uid":0/.test(String(r.body)) && !/10001/.test(String(r.body)) },
+  { id: 'REQ-form-urlencoded', expect: 'Request 对象携带 application/x-www-form-urlencoded body：uid→0',
+    run: () => sandbox.fetch(new sandbox.Request(SAFE, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'uid=10001&group=1&foo=bar' })),
+    check: (r) => String(r.body) === 'uid=0&group=1&foo=bar' },
+  { id: 'XHR-blocked-headers', expect: '被拦 XHR 补齐 getResponseHeader("Content-Type") 与 responseURL',
+    run: async () => {
+      const x = new sandbox.XMLHttpRequest();
+      x.open('POST', '//live-trace.bilibili.com/xlive/data-interface/v1/x');
+      x.send('{}');
+      await new Promise((r) => setTimeout(r, 15));
+      return { url: x.responseURL, ct: x.getResponseHeader('Content-Type'), status: x.status };
+    },
+    check: (r) => r.status === 200 && /application\/json/i.test(r.ct) && /^https:\/\/live-trace\.bilibili\.com\//.test(r.url) },
+  { id: 'XHR-blocked-arraybuf', expect: '被拦 XHR 设 responseType="arraybuffer" 时返回 ArrayBuffer 且不设 responseText',
+    run: async () => {
+      const x = new sandbox.XMLHttpRequest();
+      x.responseType = 'arraybuffer';
+      x.open('GET', BLOCKED);
+      x.send();
+      await new Promise((r) => setTimeout(r, 15));
+      return { url: BLOCKED, isAB: x.response instanceof sandbox.ArrayBuffer, hasText: Object.prototype.hasOwnProperty.call(x, 'responseText') };
+    },
+    check: (r) => r.isAB === true && r.hasText === false },
 ];
 
 (async () => {

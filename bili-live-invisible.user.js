@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live 隐身观看（含身份字段改写）
 // @namespace    local.bili.live.invisible
-// @version      2.2.0
+// @version      2.3.0
 // @description  屏蔽上报请求 + 按参考模块语义改写 access_key / room_id / uid
 // @author       xly2333
 // @license      MIT
@@ -12,33 +12,29 @@
 
 /*
  * 三处身份字段改写，语义逐条对齐参考 APK（io.github.lzghzr.biliveinvisible v1.1.0）：
- *
  *   [R1] 集合含 is_anchor | hb | heart_beat   → remove("access_key")
  *   [R2] 集合含 not_mock_enter_effect         → replace("room_id", "273022")  仅当键存在
  *   [R3] 集合含 uid 且含 group                → uid := 0
  *
- * ── v2.2.0 变更（对齐 Bilibili-Evolved PR #5918 组件版加固）──
- *  1. 新增 B 站自有域名白名单（*.bilibili.com / *.bilivideo.com），第三方域名请求与 WS 原样放行。
- *  2. JSON 文本改写新增正则快速预检（REWRITE_KEY_RE），无关大包免 JSON.parse 开销。
- *  3. fetch 完整兼容 URL 实例输入（fetch(new URL(...))），且 Request 异步分支同样遵守域名白名单。
- *  4. 被拦截的 XHR 伪造响应按 responseType（json / arraybuffer / text）返回匹配类型，避免类型异常。
+ * ── v2.3.0 全量审计加固 ──
+ *  1. 协议相对与相对路径（//data.bilibili.com/...、/xlive/.../tracker/...）先做基准 URL 归一化再匹配拦截规则，堵住 // 协议相对上报漏网。
+ *  2. 修复 fetch(req, init) 同时传入 Request 与 init.body 时忽略 init.body 改写的边界漏洞。
+ *  3. Request 异步分支新增 application/x-www-form-urlencoded 表单改写支持，非文本/二进制流仍零触碰放行。
+ *  4. 被拦 XHR 完整兼容 responseType（json/arraybuffer/blob/text）并补齐 getResponseHeader / getAllResponseHeaders / responseURL。
  */
 
 (function () {
   'use strict';
 
   const CONFIG = {
-    // 上报拦截
     blockAnalytics: true,
     blockPresenceReport: true,
     blockLowRisk: true,
-    // 身份字段改写（三处）
     rewriteAccessKey: true,   // R1
     rewriteRoomId: true,      // R2
     rewriteUid: true,         // R3
-    rewriteWebSocket: true,   // 同时作用于 WS 帧
-    domainWhitelist: true,    // 仅对 B 站自有域名执行身份字段改写
-    // 调试
+    rewriteWebSocket: true,
+    domainWhitelist: true,
     debug: false,
   };
 
@@ -50,8 +46,19 @@
 
   const BILI_HOST_RE = /(^|\.)bilibili\.com$|(^|\.)bilivideo\.com$/i;
   const REWRITE_KEY_RE = /"(?:access_key|room_id|uid|group|is_anchor|hb|heart_beat|not_mock_enter_effect)"/;
+  const FORM_KEY_RE = /(?:^|[?&])(?:access_key|room_id|uid|group|is_anchor|hb|heart_beat|not_mock_enter_effect)=/;
 
   const log = (...a) => { if (CONFIG.debug) console.info('[bili-rewrite]', ...a); };
+
+  function resolveUrl(rawUrl) {
+    const s = String(rawUrl || '');
+    if (!s) return '';
+    try {
+      return new URL(s, location.href).href;
+    } catch (_) {
+      return s;
+    }
+  }
 
   function isRewriteTarget(rawUrl) {
     if (!CONFIG.domainWhitelist) return true;
@@ -61,10 +68,6 @@
       return false;
     }
   }
-
-  // ══════════════════════════════════════════════════════════
-  // 通用：对「键值对集合」应用三处改写
-  // ══════════════════════════════════════════════════════════
 
   function applyRewrites({ has, del, set, tag }) {
     const hits = [];
@@ -95,17 +98,13 @@
     return hits;
   }
 
-  // ══════════════════════════════════════════════════════════
-  // URL query 层
-  // ══════════════════════════════════════════════════════════
-
   function rewriteUrl(rawUrl) {
     if (!CONFIG.rewriteAccessKey && !CONFIG.rewriteRoomId && !CONFIG.rewriteUid) return rawUrl;
     let u;
     try { u = new URL(rawUrl, location.href); } catch (_) { return rawUrl; }
     if (CONFIG.domainWhitelist && !BILI_HOST_RE.test(u.hostname)) return rawUrl;
+    if (!u.search || !FORM_KEY_RE.test(u.search)) return rawUrl;
     const sp = u.searchParams;
-    if ([...sp.keys()].length === 0) return rawUrl;
 
     const hits = applyRewrites({
       has: (k) => sp.has(k),
@@ -113,13 +112,8 @@
       set: (k, v) => sp.set(k, String(v)),
       tag: 'url ' + u.pathname,
     });
-    if (!hits.length) return rawUrl;
-    return u.toString();
+    return hits.length ? u.toString() : rawUrl;
   }
-
-  // ══════════════════════════════════════════════════════════
-  // Body 层：JSON / 表单 / URLSearchParams / FormData
-  // ══════════════════════════════════════════════════════════
 
   function rewriteJsonText(text) {
     if (typeof text !== 'string' || !REWRITE_KEY_RE.test(text)) return null;
@@ -137,10 +131,9 @@
   }
 
   function rewriteFormText(text) {
-    if (typeof text !== 'string' || !/^[^=&\s]+=/.test(text)) return null;
+    if (typeof text !== 'string' || !/^[^=&\s]+=/.test(text) || !FORM_KEY_RE.test('?' + text)) return null;
     let sp;
     try { sp = new URLSearchParams(text); } catch (_) { return null; }
-    if ([...sp.keys()].length === 0) return null;
 
     const hits = applyRewrites({
       has: (k) => sp.has(k),
@@ -151,7 +144,6 @@
     return hits.length ? sp.toString() : null;
   }
 
-  /** 返回改写后的 body；无需改写则返回 null */
   function rewriteBody(body, url) {
     if (body == null || (url !== undefined && !isRewriteTarget(url))) return null;
     if (typeof body === 'string') {
@@ -178,10 +170,6 @@
     return null;
   }
 
-  // ══════════════════════════════════════════════════════════
-  // 上报拦截（实测口径：367 条 HAR，遥测 26/26，误伤 0）
-  // ══════════════════════════════════════════════════════════
-
   const STATIC_ASSET = /\.(js|css|png|jpe?g|gif|webp|svg|ico|ttf|woff2?|eot|svga|mp4|m4s|m3u8|wasm|map)(\?|#|$)/i;
 
   const RULES = [
@@ -192,7 +180,8 @@
     { name: 'live-trace', tier: 'analytics',
       test: (u) => /^https?:\/\/live-trace\.bilibili\.com\//.test(u) },
     { name: 'tracker-conf', tier: 'low',
-      test: (u) => /^https?:\/\/api\.live\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\//.test(u) },
+      test: (u) => /^https?:\/\/api\.live\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\//.test(u)
+        || /^https?:\/\/live\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\//.test(u) },
     { name: 'rum-collect', tier: 'analytics',
       test: (u) => /^https?:\/\/rumt-zh\.com\/collect\//.test(u) },
     { name: 'third-party-log', tier: 'analytics',
@@ -213,7 +202,8 @@
         : false;
 
   const blockedRule = (url) => {
-    const u = String(url);
+    const u = resolveUrl(url);
+    if (!u) return undefined;
     const r = RULES.find((x) => ruleEnabled(x) && x.test(u));
     if (r) log('blocked', r.name, u);
     return r;
@@ -224,10 +214,22 @@
     headers: { 'Content-Type': 'application/json' },
   });
 
-  // ══════════════════════════════════════════════════════════
-  // fetch（整段安全网：内部异常一律回落原生 fetch）
-  // ══════════════════════════════════════════════════════════
+  function getHeaderValue(headers, name) {
+    if (!headers) return '';
+    const low = name.toLowerCase();
+    if (typeof headers.get === 'function') return String(headers.get(name) || '');
+    if (Array.isArray(headers)) {
+      const hit = headers.find((p) => Array.isArray(p) && String(p[0]).toLowerCase() === low);
+      return hit ? String(hit[1] || '') : '';
+    }
+    if (typeof headers === 'object') {
+      const k = Object.keys(headers).find((x) => x.toLowerCase() === low);
+      return k ? String(headers[k] || '') : '';
+    }
+    return '';
+  }
 
+  // ── fetch ──
   const rawFetch = window.fetch;
   if (rawFetch) {
     window.fetch = function (input, init) {
@@ -235,6 +237,7 @@
         let url = '';
         let body = null;
         let isRequest = false;
+        const hasInitBody = !!(init && init.body !== undefined);
 
         if (typeof input === 'string') {
           url = input;
@@ -248,13 +251,9 @@
           body = init && init.body;
         }
 
-        // 1) 拦截上报（优先于改写：被拦的请求整条丢弃）
         if (blockedRule(url)) return Promise.resolve(EMPTY_OK());
-
-        // 2) 域名白名单外直接原样放行
         if (!isRewriteTarget(url)) return rawFetch.apply(this, arguments);
 
-        // 3) 改写
         const newUrl = rewriteUrl(url);
         const newBody = rewriteBody(body, url);
         const urlChanged = newUrl !== url;
@@ -262,12 +261,11 @@
 
         if (!urlChanged && !bodyChanged && !isRequest) return rawFetch.apply(this, arguments);
 
-        // 4) Request 对象：异步读 body，只对 JSON 形态改写（防二进制被毁），其余原样放行
-        if (isRequest) {
+        // Request 实例且 init 未覆盖 body：异步安全检查 Request 自带 body
+        if (isRequest && !hasInitBody) {
           return (async () => {
             try {
-              const method = String((input && input.method) || 'GET').toUpperCase();
-
+              const method = String((init && init.method) || input.method || 'GET').toUpperCase();
               if (method === 'GET' || method === 'HEAD') {
                 if (!urlChanged) return rawFetch.call(this, input, init);
                 const req = new Request(newUrl, {
@@ -289,17 +287,19 @@
               catch (_) { readFailed = true; }
               if (readFailed) return rawFetch.call(this, input, init);
 
-              const rewritten = bodyText ? rewriteJsonText(bodyText) : null;
+              const ct = getHeaderValue((init && init.headers) || input.headers, 'content-type').toLowerCase();
               const isJsonText = !!bodyText && /^\s*[[{]/.test(bodyText);
+              const isFormText = !!bodyText && (ct.includes('application/x-www-form-urlencoded') || (!ct && /^[^=&\s]+=/.test(bodyText) && FORM_KEY_RE.test('?' + bodyText)));
+              const rewritten = isJsonText ? rewriteJsonText(bodyText) : isFormText ? rewriteFormText(bodyText) : null;
 
               if (!urlChanged && rewritten === null) return rawFetch.call(this, input, init);
-              if (!isJsonText) return rawFetch.call(this, input, init);
+              if (!isJsonText && !isFormText) return rawFetch.call(this, input, init);
 
               const req = new Request(newUrl, {
                 method: input.method,
                 headers: input.headers,
                 body: rewritten !== null ? rewritten : bodyText,
-                mode: input.method ? input.mode : undefined,
+                mode: input.mode,
                 credentials: input.credentials,
                 cache: input.cache,
                 redirect: input.redirect,
@@ -314,6 +314,23 @@
           })();
         }
 
+        // Request 实例但 init 显式传入了 body：合并 Request 属性与改写后的 init.body
+        if (isRequest && hasInitBody) {
+          if (!urlChanged && !bodyChanged) return rawFetch.apply(this, arguments);
+          const mergedInit = Object.assign({
+            method: input.method,
+            headers: input.headers,
+            mode: input.mode,
+            credentials: input.credentials,
+            cache: input.cache,
+            redirect: input.redirect,
+            referrer: input.referrer,
+            integrity: input.integrity,
+          }, init || {});
+          if (bodyChanged) mergedInit.body = newBody;
+          return rawFetch.call(this, newUrl, mergedInit);
+        }
+
         const nextInit = Object.assign({}, init || {});
         if (bodyChanged) nextInit.body = newBody;
         return rawFetch.call(this, newUrl, nextInit);
@@ -324,10 +341,7 @@
     };
   }
 
-  // ══════════════════════════════════════════════════════════
-  // XMLHttpRequest
-  // ══════════════════════════════════════════════════════════
-
+  // ── XMLHttpRequest ──
   const XHR = window.XMLHttpRequest;
   if (XHR) {
     const rawOpen = XHR.prototype.open;
@@ -351,6 +365,7 @@
         const rawUrl = this.__biliRawUrl || this.__biliUrl || '';
         if (blockedRule(rawUrl)) {
           const xhr = this;
+          const resolvedUrl = resolveUrl(rawUrl);
           setTimeout(() => {
             const text = '{"code":0}';
             const rt = xhr.responseType || '';
@@ -359,12 +374,23 @@
               responseVal = { code: 0 };
             } else if (rt === 'arraybuffer') {
               responseVal = new ArrayBuffer(0);
+            } else if (rt === 'blob' && typeof Blob !== 'undefined') {
+              responseVal = new Blob([text], { type: 'application/json' });
             }
             const props = {
               readyState: { value: 4, configurable: true },
               status: { value: 200, configurable: true },
               statusText: { value: 'OK', configurable: true },
+              responseURL: { value: resolvedUrl, configurable: true },
               response: { value: responseVal, configurable: true },
+              getResponseHeader: {
+                value: (name) => (String(name || '').toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null),
+                configurable: true,
+              },
+              getAllResponseHeaders: {
+                value: () => 'content-type: application/json; charset=utf-8\r\n',
+                configurable: true,
+              },
             };
             if (rt === '' || rt === 'text') {
               props.responseText = { value: text, configurable: true };
@@ -390,10 +416,7 @@
     };
   }
 
-  // ══════════════════════════════════════════════════════════
-  // navigator.sendBeacon
-  // ══════════════════════════════════════════════════════════
-
+  // ── navigator.sendBeacon ──
   if (navigator.sendBeacon) {
     const rawBeacon = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function (url, data) {
@@ -411,10 +434,7 @@
     };
   }
 
-  // ══════════════════════════════════════════════════════════
-  // WebSocket：改写鉴权/心跳帧里的身份字段
-  // ══════════════════════════════════════════════════════════
-
+  // ── WebSocket ──
   if (CONFIG.rewriteWebSocket && window.WebSocket) {
     const RawWS = window.WebSocket;
 
@@ -429,7 +449,7 @@
     };
 
     const rewriteFrame = (data, wsUrl) => {
-      if (!isRewriteTarget(wsUrl)) return null;
+      if (!CONFIG.rewriteWebSocket || !isRewriteTarget(wsUrl)) return null;
       try {
         if (typeof data === 'string') {
           const asJson = rewriteJsonText(data);
@@ -454,8 +474,7 @@
           const bodyBytes = enc.encode(newBody);
           const out = new Uint8Array(16 + bodyBytes.length);
           out.set(bytes.subarray(0, 16));
-          const dv = new DataView(out.buffer);
-          dv.setUint32(0, out.length, false);
+          new DataView(out.buffer).setUint32(0, out.length, false);
           out.set(bodyBytes, 16);
           log('ws danmu frame rewritten', newBody.slice(0, 80));
           return out;
@@ -486,12 +505,8 @@
     window.WebSocket = Wrapped;
   }
 
-  // ══════════════════════════════════════════════════════════
-  // 运行期开关
-  // ══════════════════════════════════════════════════════════
-
   window.__BILI_INVISIBLE__ = {
-    version: '2.2.0',
+    version: '2.3.0',
     config: CONFIG,
     targetRoomId: TARGET_ROOM_ID,
     rules: RULES.map((r) => ({ name: r.name, tier: r.tier })),
