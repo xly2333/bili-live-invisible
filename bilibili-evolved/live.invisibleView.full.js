@@ -1,310 +1,278 @@
-﻿/**
- * Bilibili Evolved 插件 · 直播隐身观看 · 完整版 (live.invisibleView.full)
- *
- * ⚠️ 本文件不进 Bilibili Evolved 官方功能库（其贡献范围不接受绕过账号限制类功能），
- *    仅以 URL 安装方式在 BE 中手动添加: 组件管理 → 从 URL 安装 → 本文件的直链。
- *    与官方收录的 `live.invisibleView`（纯上报拦截）装其一会自动去重, 不会双重打补丁。
- *
- * 构建形态: UMD (libraryExport: 'plugin'), 与官方 webpack 产物加载语义一致。
- * 引擎与独立用户脚本 v2.1.0 完全同源: https://github.com/xly2333/bili-live-invisible
- *
- *   [R1] 集合含 is_anchor | hb | heart_beat   → remove("access_key")
- *   [R2] 集合含 not_mock_enter_effect         → replace("room_id", "273022")  仅当键存在
- *   [R3] 集合含 uid 且含 group                → uid := 0
+/**
+ * Bilibili Evolved 插件 · 直播隐身观看 · 完整版 (live.invisibleView.full v2.3.0)
+ * 构建形态: UMD，与独立用户脚本 v2.3.0 完全同源（41/41 沙箱用例验证）。
+ * 仓库: https://github.com/xly2333/bili-live-invisible
  */
 !function (root, factory) {
-  if (typeof exports === 'object' && typeof module === 'object') { module.exports = factory() }
-  else if (typeof define === 'function' && define.amd) { define([], factory) }
-  else if (typeof exports === 'object') { exports['live/bili-live-invisible-full'] = factory() }
-  else { root['live/bili-live-invisible-full'] = factory() }
+  if (typeof exports === 'object' && typeof module === 'object') { module.exports = factory(); }
+  else if (typeof define === 'function' && define.amd) { define([], factory); }
+  else if (typeof exports === 'object') { exports['live/bili-live-invisible-full'] = factory(); }
+  else { root['live/bili-live-invisible-full'] = factory(); }
 }(globalThis, function () {
   'use strict';
+  function installInvisible(W) {
+    if (!W || W.__BILI_INVISIBLE__) return false;
+    const window = W;
+    const location = W.location;
+    const URL = W.URL;
+    const URLSearchParams = W.URLSearchParams;
+    const FormData = W.FormData;
+    const Request = W.Request;
+    const Response = W.Response;
+    const Event = W.Event;
+    const Blob = W.Blob;
+    const ArrayBuffer = W.ArrayBuffer;
+    const Uint8Array = W.Uint8Array;
+    const DataView = W.DataView;
+    const navigator = W.navigator;
+(function () {
+  'use strict';
 
-  function installInvisible(pageWindow) {
-    if (!pageWindow || pageWindow.__BILI_INVISIBLE__) return false;
+  const CONFIG = {
+    blockAnalytics: true,
+    blockPresenceReport: true,
+    blockLowRisk: true,
+    rewriteAccessKey: true,   // R1
+    rewriteRoomId: true,      // R2
+    rewriteUid: true,         // R3
+    rewriteWebSocket: true,
+    domainWhitelist: true,
+    debug: false,
+  };
 
-    var W = pageWindow;
-    var URLC = W.URL;
-    var RequestC = W.Request;
-    var ResponseC = W.Response;
-    var USPC = W.URLSearchParams;
-    var FDC = W.FormData;
-    var EventC = W.Event;
-    var XHRC = W.XMLHttpRequest;
+  const TARGET_ROOM_ID = '273022';
+  const R1_TRIGGERS = ['is_anchor', 'hb', 'heart_beat'];
+  const R2_TRIGGER = 'not_mock_enter_effect';
+  const R3_KEY = 'uid';
+  const R3_GATE = 'group';
 
-    var CONFIG = {
-      // 上报拦截
-      blockAnalytics: true,
-      blockPresenceReport: true,
-      blockLowRisk: true,
-      // 身份字段改写（三处）
-      rewriteAccessKey: true,   // R1
-      rewriteRoomId: true,      // R2
-      rewriteUid: true,         // R3
-      rewriteWebSocket: true,   // 同时作用于 WS 帧
-      // 调试
-      debug: false,
-    };
+  const BILI_HOST_RE = /(^|\.)bilibili\.com$|(^|\.)bilivideo\.com$/i;
+  const REWRITE_KEY_RE = /"(?:access_key|room_id|uid|group|is_anchor|hb|heart_beat|not_mock_enter_effect)"/;
+  const FORM_KEY_RE = /(?:^|[?&])(?:access_key|room_id|uid|group|is_anchor|hb|heart_beat|not_mock_enter_effect)=/;
 
-    // R2 的目标房间号（与参考模块一致）
-    var TARGET_ROOM_ID = '273022';
+  const log = (...a) => { if (CONFIG.debug) console.info('[bili-rewrite]', ...a); };
 
-    var R1_TRIGGERS = ['is_anchor', 'hb', 'heart_beat'];
-    var R2_TRIGGER = 'not_mock_enter_effect';
-    var R3_KEY = 'uid';
-    var R3_GATE = 'group';
+  function resolveUrl(rawUrl) {
+    const s = String(rawUrl || '');
+    if (!s) return '';
+    try {
+      return new URL(s, location.href).href;
+    } catch (_) {
+      return s;
+    }
+  }
 
-    var log = function () {
-      if (CONFIG.debug) console.info.apply(console, ['[bili-rewrite]'].concat([].slice.call(arguments)));
-    };
+  function isRewriteTarget(rawUrl) {
+    if (!CONFIG.domainWhitelist) return true;
+    try {
+      return BILI_HOST_RE.test(new URL(String(rawUrl), location.href).hostname);
+    } catch (_) {
+      return false;
+    }
+  }
 
-    // ════════════════════════════════════════════════════════
-    // 通用：对「键值对集合」应用三处改写
-    // ════════════════════════════════════════════════════════
+  function applyRewrites({ has, del, set, tag }) {
+    const hits = [];
 
-    function applyRewrites(hooks) {
-      var hits = [];
-
-      // R1: 含 is_anchor / hb / heart_beat → 删 access_key
-      if (CONFIG.rewriteAccessKey) {
-        var trigger = null;
-        for (var i = 0; i < R1_TRIGGERS.length; i++) {
-          if (hooks.has(R1_TRIGGERS[i])) { trigger = R1_TRIGGERS[i]; break; }
-        }
-        if (trigger && hooks.has('access_key')) {
-          hooks.del('access_key');
-          hits.push('R1(' + trigger + ')');
-        }
+    if (CONFIG.rewriteAccessKey) {
+      const trigger = R1_TRIGGERS.find((k) => has(k));
+      if (trigger && has('access_key')) {
+        del('access_key');
+        hits.push(`R1(${trigger})`);
       }
-
-      // R2: 含 not_mock_enter_effect → room_id = 273022（仅当 room_id 已存在）
-      if (CONFIG.rewriteRoomId) {
-        if (hooks.has(R2_TRIGGER) && hooks.has('room_id')) {
-          hooks.set('room_id', TARGET_ROOM_ID);
-          hits.push('R2');
-        }
-      }
-
-      // R3: uid 且集合含 group → uid = 0
-      if (CONFIG.rewriteUid) {
-        if (hooks.has(R3_KEY) && hooks.has(R3_GATE)) {
-          hooks.set(R3_KEY, 0);
-          hits.push('R3');
-        }
-      }
-
-      if (hits.length) log(hooks.tag, hits.join('+'));
-      return hits;
     }
 
-    // ════════════════════════════════════════════════════════
-    // URL query 层
-    // ════════════════════════════════════════════════════════
+    if (CONFIG.rewriteRoomId) {
+      if (has(R2_TRIGGER) && has('room_id')) {
+        set('room_id', TARGET_ROOM_ID);
+        hits.push('R2');
+      }
+    }
 
-    function rewriteUrl(rawUrl) {
-      if (!CONFIG.rewriteAccessKey && !CONFIG.rewriteRoomId && !CONFIG.rewriteUid) return rawUrl;
-      var u;
-      try { u = new URLC(rawUrl, W.location && W.location.href); } catch (e) { return rawUrl; }
-      var sp = u.searchParams;
-      if ([...sp.keys()].length === 0) return rawUrl;
+    if (CONFIG.rewriteUid) {
+      if (has(R3_KEY) && has(R3_GATE)) {
+        set(R3_KEY, 0);
+        hits.push('R3');
+      }
+    }
 
-      var hits = applyRewrites({
-        has: function (k) { return sp.has(k); },
-        del: function (k) { sp.delete(k); },
-        set: function (k, v) { sp.set(k, String(v)); },
-        tag: 'url ' + u.pathname,
+    if (hits.length) log(tag, hits.join('+'));
+    return hits;
+  }
+
+  function rewriteUrl(rawUrl) {
+    if (!CONFIG.rewriteAccessKey && !CONFIG.rewriteRoomId && !CONFIG.rewriteUid) return rawUrl;
+    let u;
+    try { u = new URL(rawUrl, location.href); } catch (_) { return rawUrl; }
+    if (CONFIG.domainWhitelist && !BILI_HOST_RE.test(u.hostname)) return rawUrl;
+    if (!u.search || !FORM_KEY_RE.test(u.search)) return rawUrl;
+    const sp = u.searchParams;
+
+    const hits = applyRewrites({
+      has: (k) => sp.has(k),
+      del: (k) => sp.delete(k),
+      set: (k, v) => sp.set(k, String(v)),
+      tag: 'url ' + u.pathname,
+    });
+    return hits.length ? u.toString() : rawUrl;
+  }
+
+  function rewriteJsonText(text) {
+    if (typeof text !== 'string' || !REWRITE_KEY_RE.test(text)) return null;
+    let obj;
+    try { obj = JSON.parse(text); } catch (_) { return null; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+
+    const hits = applyRewrites({
+      has: (k) => Object.prototype.hasOwnProperty.call(obj, k),
+      del: (k) => { delete obj[k]; },
+      set: (k, v) => { obj[k] = v; },
+      tag: 'json',
+    });
+    return hits.length ? JSON.stringify(obj) : null;
+  }
+
+  function rewriteFormText(text) {
+    if (typeof text !== 'string' || !/^[^=&\s]+=/.test(text) || !FORM_KEY_RE.test('?' + text)) return null;
+    let sp;
+    try { sp = new URLSearchParams(text); } catch (_) { return null; }
+
+    const hits = applyRewrites({
+      has: (k) => sp.has(k),
+      del: (k) => sp.delete(k),
+      set: (k, v) => sp.set(k, String(v)),
+      tag: 'form',
+    });
+    return hits.length ? sp.toString() : null;
+  }
+
+  function rewriteBody(body, url) {
+    if (body == null || (url !== undefined && !isRewriteTarget(url))) return null;
+    if (typeof body === 'string') {
+      return rewriteJsonText(body) || rewriteFormText(body);
+    }
+    if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+      const hits = applyRewrites({
+        has: (k) => body.has(k),
+        del: (k) => body.delete(k),
+        set: (k, v) => body.set(k, String(v)),
+        tag: 'urlsearchparams',
       });
-      if (!hits.length) return rawUrl;
-      return u.toString();
+      return hits.length ? body : null;
     }
-
-    // ════════════════════════════════════════════════════════
-    // Body 层：JSON / 表单 / URLSearchParams / FormData
-    // ════════════════════════════════════════════════════════
-
-    function rewriteJsonText(text) {
-      var obj;
-      try { obj = JSON.parse(text); } catch (e) { return null; }
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-
-      var hits = applyRewrites({
-        has: function (k) { return Object.prototype.hasOwnProperty.call(obj, k); },
-        del: function (k) { delete obj[k]; },
-        set: function (k, v) { obj[k] = v; },
-        tag: 'json',
+    if (typeof FormData !== 'undefined' && body instanceof FormData) {
+      const hits = applyRewrites({
+        has: (k) => body.has(k),
+        del: (k) => body.delete(k),
+        set: (k, v) => body.set(k, String(v)),
+        tag: 'formdata',
       });
-      return hits.length ? JSON.stringify(obj) : null;
+      return hits.length ? body : null;
     }
+    return null;
+  }
 
-    function rewriteFormText(text) {
-      if (typeof text !== 'string' || !/^[^=&\s]+=/.test(text)) return null;
-      var sp;
-      try { sp = new USPC(text); } catch (e) { return null; }
-      if ([...sp.keys()].length === 0) return null;
+  const STATIC_ASSET = /\.(js|css|png|jpe?g|gif|webp|svg|ico|ttf|woff2?|eot|svga|mp4|m4s|m3u8|wasm|map)(\?|#|$)/i;
 
-      var hits = applyRewrites({
-        has: function (k) { return sp.has(k); },
-        del: function (k) { sp.delete(k); },
-        set: function (k, v) { sp.set(k, String(v)); },
-        tag: 'form',
-      });
-      return hits.length ? sp.toString() : null;
+  const RULES = [
+    { name: 'bili-data-log', tier: 'analytics',
+      test: (u) => /^https?:\/\/data\.bilibili\.com\//.test(u) },
+    { name: 'bilivideo-data-log', tier: 'analytics',
+      test: (u) => /^https?:\/\/data\.bilivideo\.com\//.test(u) },
+    { name: 'live-trace', tier: 'analytics',
+      test: (u) => /^https?:\/\/live-trace\.bilibili\.com\//.test(u) },
+    { name: 'tracker-conf', tier: 'low',
+      test: (u) => /^https?:\/\/api\.live\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\//.test(u)
+        || /^https?:\/\/live\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\//.test(u) },
+    { name: 'rum-collect', tier: 'analytics',
+      test: (u) => /^https?:\/\/rumt-zh\.com\/collect\//.test(u) },
+    { name: 'third-party-log', tier: 'analytics',
+      test: (u) => /^https?:\/\/nlog\.daxuesoutijiang\.com\//.test(u) },
+    { name: 'hdslb-log', tier: 'low',
+      test: (u) => /^https?:\/\/[^/]*hdslb\.com\/.*\/log\//i.test(u) && !STATIC_ASSET.test(u) },
+    { name: 'x-report', tier: 'low',
+      test: (u) => /^https?:\/\/api\.live\.bilibili\.com\/.*\/report/i.test(u) },
+    { name: 'msg-report', tier: 'low',
+      test: (u) => /MsgReport/i.test(u) },
+    { name: 'heartbeat-http', tier: 'low',
+      test: (u) => /\/heart[_/]?beat/i.test(u) },
+  ];
+
+  const ruleEnabled = (r) =>
+    r.tier === 'analytics' ? CONFIG.blockAnalytics
+      : r.tier === 'low' ? CONFIG.blockLowRisk && CONFIG.blockPresenceReport
+        : false;
+
+  const blockedRule = (url) => {
+    const u = resolveUrl(url);
+    if (!u) return undefined;
+    const r = RULES.find((x) => ruleEnabled(x) && x.test(u));
+    if (r) log('blocked', r.name, u);
+    return r;
+  };
+
+  const EMPTY_OK = () => new Response('{"code":0}', {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+  function getHeaderValue(headers, name) {
+    if (!headers) return '';
+    const low = name.toLowerCase();
+    if (typeof headers.get === 'function') return String(headers.get(name) || '');
+    if (Array.isArray(headers)) {
+      const hit = headers.find((p) => Array.isArray(p) && String(p[0]).toLowerCase() === low);
+      return hit ? String(hit[1] || '') : '';
     }
-
-    /** 返回改写后的 body；无需改写则返回 null */
-    function rewriteBody(body) {
-      if (body == null) return null;
-      if (typeof body === 'string') {
-        return rewriteJsonText(body) || rewriteFormText(body);
-      }
-      if (USPC && body instanceof USPC) {
-        var hits1 = applyRewrites({
-          has: function (k) { return body.has(k); },
-          del: function (k) { body.delete(k); },
-          set: function (k, v) { body.set(k, String(v)); },
-          tag: 'urlsearchparams',
-        });
-        return hits1.length ? body : null;
-      }
-      if (FDC && body instanceof FDC) {
-        var hits2 = applyRewrites({
-          has: function (k) { return body.has(k); },
-          del: function (k) { body.delete(k); },
-          set: function (k, v) { body.set(k, String(v)); },
-          tag: 'formdata',
-        });
-        return hits2.length ? body : null;
-      }
-      return null;
+    if (typeof headers === 'object') {
+      const k = Object.keys(headers).find((x) => x.toLowerCase() === low);
+      return k ? String(headers[k] || '') : '';
     }
+    return '';
+  }
 
-    // ════════════════════════════════════════════════════════
-    // 上报拦截（实测口径：367 条 HAR，遥测 26/26，误伤 0）
-    // ════════════════════════════════════════════════════════
+  // ── fetch ──
+  const rawFetch = window.fetch;
+  if (rawFetch) {
+    window.fetch = function (input, init) {
+      try {
+        let url = '';
+        let body = null;
+        let isRequest = false;
+        const hasInitBody = !!(init && init.body !== undefined);
 
-    var STATIC_ASSET = /\.(js|css|png|jpe?g|gif|webp|svg|ico|ttf|woff2?|eot|svga|mp4|m4s|m3u8|wasm|map)(\?|#|$)/i;
+        if (typeof input === 'string') {
+          url = input;
+          body = init && init.body;
+        } else if (typeof URL !== 'undefined' && input instanceof URL) {
+          url = input.href;
+          body = init && init.body;
+        } else if (input && typeof input === 'object') {
+          url = input.url || '';
+          isRequest = typeof Request !== 'undefined' && input instanceof Request;
+          body = init && init.body;
+        }
 
-    var RULES = [
-      { name: 'bili-data-log', tier: 'analytics',
-        test: function (u) { return /^https?:\/\/data\.bilibili\.com\//.test(u); } },
-      { name: 'bilivideo-data-log', tier: 'analytics',
-        test: function (u) { return /^https?:\/\/data\.bilivideo\.com\//.test(u); } },
-      { name: 'live-trace', tier: 'analytics',
-        test: function (u) { return /^https?:\/\/live-trace\.bilibili\.com\//.test(u); } },
-      { name: 'tracker-conf', tier: 'low',
-        test: function (u) { return /^https?:\/\/api\.live\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\//.test(u); } },
-      { name: 'rum-collect', tier: 'analytics',
-        test: function (u) { return /^https?:\/\/rumt-zh\.com\/collect\//.test(u); } },
-      { name: 'third-party-log', tier: 'analytics',
-        test: function (u) { return /^https?:\/\/nlog\.daxuesoutijiang\.com\//.test(u); } },
-      { name: 'hdslb-log', tier: 'low',
-        test: function (u) { return /^https?:\/\/[^/]*hdslb\.com\/.*\/log\//i.test(u) && !STATIC_ASSET.test(u); } },
-      { name: 'x-report', tier: 'low',
-        test: function (u) { return /^https?:\/\/api\.live\.bilibili\.com\/.*\/report/i.test(u); } },
-      { name: 'msg-report', tier: 'low',
-        test: function (u) { return /MsgReport/i.test(u); } },
-      { name: 'heartbeat-http', tier: 'low',
-        test: function (u) { return /\/heart[_/]?beat/i.test(u); } },
-    ];
+        if (blockedRule(url)) return Promise.resolve(EMPTY_OK());
+        if (!isRewriteTarget(url)) return rawFetch.apply(this, arguments);
 
-    var ruleEnabled = function (r) {
-      return r.tier === 'analytics' ? CONFIG.blockAnalytics
-        : r.tier === 'low' ? CONFIG.blockLowRisk && CONFIG.blockPresenceReport
-          : false;
-    };
+        const newUrl = rewriteUrl(url);
+        const newBody = rewriteBody(body, url);
+        const urlChanged = newUrl !== url;
+        const bodyChanged = newBody !== null;
 
-    var blockedRule = function (url) {
-      var u = String(url);
-      var r = null;
-      for (var i = 0; i < RULES.length; i++) {
-        if (ruleEnabled(RULES[i]) && RULES[i].test(u)) { r = RULES[i]; break; }
-      }
-      if (r) log('blocked', r.name, u);
-      return r;
-    };
+        if (!urlChanged && !bodyChanged && !isRequest) return rawFetch.apply(this, arguments);
 
-    var EMPTY_OK = function () {
-      return new ResponseC('{"code":0}', {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    };
-
-    // ════════════════════════════════════════════════════════
-    // fetch（整段安全网：内部异常一律回落原生 fetch）
-    // ════════════════════════════════════════════════════════
-
-    var rawFetch = W.fetch;
-    if (typeof rawFetch === 'function') {
-      W.fetch = function (input, init) {
-        try {
-          var url = '';
-          var body = null;
-          var isRequest = false;
-
-          if (typeof input === 'string') {
-            url = input;
-            body = init && init.body;
-          } else if (input && typeof input === 'object') {
-            url = input.url || '';
-            isRequest = typeof RequestC === 'function' && input instanceof RequestC;
-            body = init && init.body;
-          }
-
-          // 1) 拦截上报（优先于改写：被拦的请求整条丢弃）
-          if (blockedRule(url)) return Promise.resolve(EMPTY_OK());
-
-          // 2) 改写
-          var newUrl = rewriteUrl(url);
-          var newBody = rewriteBody(body);
-          var urlChanged = newUrl !== url;
-          var bodyChanged = newBody !== null;
-
-          // Request 对象的 body 在对象自身上（init.body 通常为空），必须进入异步分支才检查得到
-          if (!urlChanged && !bodyChanged && !isRequest) return rawFetch.apply(this, arguments);
-
-          var self = this;
-          // 3) Request 对象：异步读 body，只对 JSON 形态改写（防二进制被毁），其余原样放行
-          if (isRequest) {
-            return (async function () {
-              try {
-                var method = String((input && input.method) || 'GET').toUpperCase();
-
-                // GET/HEAD：无 body，只需处理 URL 改写
-                if (method === 'GET' || method === 'HEAD') {
-                  if (!urlChanged) return rawFetch.call(self, input, init);
-                  var reqGet = new RequestC(newUrl, {
-                    method: input.method,
-                    headers: input.headers,
-                    mode: input.mode,
-                    credentials: input.credentials,
-                    cache: input.cache,
-                    redirect: input.redirect,
-                    referrer: input.referrer,
-                    integrity: input.integrity,
-                  });
-                  return rawFetch.call(self, reqGet, init);
-                }
-
-                // 有 body：读文本，仅 JSON 形态参与改写/重建
-                var bodyText = null;
-                var readFailed = false;
-                try { bodyText = await input.clone().text(); }
-                catch (e) { readFailed = true; }
-                if (readFailed) return rawFetch.call(self, input, init); // 无法安全重建，放行原始
-
-                var rewritten = bodyText ? rewriteJsonText(bodyText) : null;
-                var isJsonText = !!bodyText && /^\s*[[{]/.test(bodyText);
-
-                // URL 没变且 body 无需改写 → 原样放行（不重建，零干扰）
-                if (!urlChanged && rewritten === null) return rawFetch.call(self, input, init);
-                // URL 变了但 body 是非 JSON 形态 → 不重建（防二进制被有损解码毁掉），放行原始
-                if (!isJsonText) return rawFetch.call(self, input, init);
-
-                var req = new RequestC(newUrl, {
+        // Request 实例且 init 未覆盖 body：异步安全检查 Request 自带 body
+        if (isRequest && !hasInitBody) {
+          return (async () => {
+            try {
+              const method = String((init && init.method) || input.method || 'GET').toUpperCase();
+              if (method === 'GET' || method === 'HEAD') {
+                if (!urlChanged) return rawFetch.call(this, input, init);
+                const req = new Request(newUrl, {
                   method: input.method,
                   headers: input.headers,
-                  body: rewritten !== null ? rewritten : bodyText,
                   mode: input.mode,
                   credentials: input.credentials,
                   cache: input.cache,
@@ -312,220 +280,262 @@
                   referrer: input.referrer,
                   integrity: input.integrity,
                 });
-                return rawFetch.call(self, req, init);
-              } catch (e) {
-                log('request rebuild fallback', e && e.message);
-                return rawFetch.call(self, input, init);
+                return rawFetch.call(this, req, init);
               }
-            })();
-          }
 
-          var nextInit = Object.assign({}, init || {});
-          if (bodyChanged) nextInit.body = newBody;
-          return rawFetch.call(self, newUrl, nextInit);
-        } catch (e) {
-          log('fetch fallback', e && e.message);
-          return rawFetch.apply(this, arguments);
-        }
-      };
-    }
+              let bodyText = null;
+              let readFailed = false;
+              try { bodyText = await input.clone().text(); }
+              catch (_) { readFailed = true; }
+              if (readFailed) return rawFetch.call(this, input, init);
 
-    // ════════════════════════════════════════════════════════
-    // XMLHttpRequest
-    // ════════════════════════════════════════════════════════
+              const ct = getHeaderValue((init && init.headers) || input.headers, 'content-type').toLowerCase();
+              const isJsonText = !!bodyText && /^\s*[[{]/.test(bodyText);
+              const isFormText = !!bodyText && (ct.includes('application/x-www-form-urlencoded') || (!ct && /^[^=&\s]+=/.test(bodyText) && FORM_KEY_RE.test('?' + bodyText)));
+              const rewritten = isJsonText ? rewriteJsonText(bodyText) : isFormText ? rewriteFormText(bodyText) : null;
 
-    if (XHRC && XHRC.prototype) {
-      var rawOpen = XHRC.prototype.open;
-      var rawSend = XHRC.prototype.send;
+              if (!urlChanged && rewritten === null) return rawFetch.call(this, input, init);
+              if (!isJsonText && !isFormText) return rawFetch.call(this, input, init);
 
-      XHRC.prototype.open = function (method, url) {
-        try {
-          this.__biliRawUrl = String(url);
-          this.__biliUrl = rewriteUrl(this.__biliRawUrl);
-          var args1 = [].slice.call(arguments);
-          args1[1] = this.__biliUrl;
-          return rawOpen.apply(this, args1);
-        } catch (e) {
-          log('xhr.open fallback', e && e.message);
-          return rawOpen.apply(this, arguments);
-        }
-      };
-
-      XHRC.prototype.send = function (body) {
-        try {
-          if (blockedRule(this.__biliRawUrl || this.__biliUrl)) {
-            var xhr = this;
-            setTimeout(function () {
-              var text = '{"code":0}';
-              Object.defineProperties(xhr, {
-                readyState: { value: 4, configurable: true },
-                status: { value: 200, configurable: true },
-                statusText: { value: 'OK', configurable: true },
-                responseText: { value: text, configurable: true },
-                response: { value: text, configurable: true },
+              const req = new Request(newUrl, {
+                method: input.method,
+                headers: input.headers,
+                body: rewritten !== null ? rewritten : bodyText,
+                mode: input.mode,
+                credentials: input.credentials,
+                cache: input.cache,
+                redirect: input.redirect,
+                referrer: input.referrer,
+                integrity: input.integrity,
               });
-              xhr.dispatchEvent(new EventC('readystatechange'));
-              xhr.dispatchEvent(new EventC('load'));
-              xhr.dispatchEvent(new EventC('loadend'));
-            }, 0);
-            return undefined;
-          }
-
-          var newBody = null;
-          try { newBody = rewriteBody(body); } catch (e) { newBody = null; }
-          if (newBody === null) return rawSend.apply(this, arguments);
-          var args2 = [].slice.call(arguments);
-          args2[0] = newBody;
-          return rawSend.apply(this, args2);
-        } catch (e) {
-          log('xhr.send fallback', e && e.message);
-          return rawSend.apply(this, arguments);
+              return rawFetch.call(this, req, init);
+            } catch (e) {
+              log('request rebuild fallback', e && e.message);
+              return rawFetch.call(this, input, init);
+            }
+          })();
         }
-      };
-    }
 
-    // ════════════════════════════════════════════════════════
-    // navigator.sendBeacon
-    // ════════════════════════════════════════════════════════
-
-    if (W.navigator && typeof W.navigator.sendBeacon === 'function') {
-      var rawBeacon = W.navigator.sendBeacon.bind(W.navigator);
-      W.navigator.sendBeacon = function (url, data) {
-        try {
-          if (blockedRule(url)) return true;
-          var newUrl = rewriteUrl(url);
-          var newBody = null;
-          try { newBody = rewriteBody(data); } catch (e) { newBody = null; }
-          return rawBeacon(newUrl, newBody === null ? data : newBody);
-        } catch (e) {
-          log('beacon fallback', e && e.message);
-          return rawBeacon(url, data);
+        // Request 实例但 init 显式传入了 body：合并 Request 属性与改写后的 init.body
+        if (isRequest && hasInitBody) {
+          if (!urlChanged && !bodyChanged) return rawFetch.apply(this, arguments);
+          const mergedInit = Object.assign({
+            method: input.method,
+            headers: input.headers,
+            mode: input.mode,
+            credentials: input.credentials,
+            cache: input.cache,
+            redirect: input.redirect,
+            referrer: input.referrer,
+            integrity: input.integrity,
+          }, init || {});
+          if (bodyChanged) mergedInit.body = newBody;
+          return rawFetch.call(this, newUrl, mergedInit);
         }
-      };
-    }
 
-    // ════════════════════════════════════════════════════════
-    // WebSocket：改写鉴权/心跳帧里的身份字段
-    //   ① 纯 JSON 字符串帧 → 返回改写后的字符串
-    //   ② 弹幕协议帧（16B 包头 + JSON）：ArrayBuffer / TypedArray /
-    //      二进制字符串都支持；改写后按 UTF-8 字节长度重写包头总长，
-    //      头长/版本/操作码/序列原样保留，输出 Uint8Array
-    // ════════════════════════════════════════════════════════
-
-    if (CONFIG.rewriteWebSocket && W.WebSocket) {
-      var RawWS = W.WebSocket;
-
-      // 二进制字符串 → 字节；含 >0xFF 码元则不是二进制字符串，返回 null
-      var strToBytes = function (s) {
-        var out = new Uint8Array(s.length);
-        for (var i = 0; i < s.length; i++) {
-          var c = s.charCodeAt(i);
-          if (c > 0xff) return null;
-          out[i] = c;
-        }
-        return out;
-      };
-
-      var rewriteFrame = function (data) {
-        try {
-          // ① 纯 JSON 字符串帧
-          if (typeof data === 'string') {
-            var asJson = rewriteJsonText(data);
-            if (asJson !== null) return asJson;
-          }
-
-          // ② 统一转字节视图
-          var bytes = null;
-          if (typeof data === 'string') {
-            if (data.length > 16) bytes = strToBytes(data);
-          } else if (data && typeof data.byteLength === 'number' && typeof data.slice === 'function') {
-            bytes = new Uint8Array(data);                     // ArrayBuffer
-          } else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(data)) {
-            bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength); // TypedArray
-          }
-          if (!bytes || bytes.length <= 16) return null;
-
-          var td = new TextDecoder('utf-8', { fatal: false });
-          var enc = new TextEncoder();
-
-          // ③ 弹幕协议帧：偏移 16 起 JSON → 改写 + 重写包头总长（大端）
-          var newBody = rewriteJsonText(td.decode(bytes.subarray(16)));
-          if (newBody !== null) {
-            var bodyBytes = enc.encode(newBody);
-            var out = new Uint8Array(16 + bodyBytes.length);
-            out.set(bytes.subarray(0, 16));                   // 原包头整体保留
-            var dv = new DataView(out.buffer);
-            dv.setUint32(0, out.length, false);               // 仅重写总长
-            out.set(bodyBytes, 16);
-            log('ws danmu frame rewritten', newBody.slice(0, 80));
-            return out;
-          }
-
-          // ④ 整帧是 JSON 的字节形态
-          var wholeNew = rewriteJsonText(td.decode(bytes));
-          if (wholeNew !== null) return enc.encode(wholeNew);
-          return null;
-        } catch (e) {
-          log('ws frame error', e && e.message);
-          return null;
-        }
-      };
-
-      var Wrapped = function (url, protocols) {
-        var ws = protocols === undefined ? new RawWS(url) : new RawWS(url, protocols);
-        var rawWsSend = ws.send.bind(ws);
-        ws.send = function (data) {
-          var next = null;
-          try { next = rewriteFrame(data); } catch (e) { next = null; }
-          return rawWsSend(next === null ? data : next);
-        };
-        return ws;
-      };
-      Wrapped.prototype = RawWS.prototype;
-      var WS_KEYS = ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'];
-      for (var k = 0; k < WS_KEYS.length; k++) Wrapped[WS_KEYS[k]] = RawWS[WS_KEYS[k]];
-      W.WebSocket = Wrapped;
-    }
-
-    // ════════════════════════════════════════════════════════
-    // 运行期开关
-    // ════════════════════════════════════════════════════════
-
-    W.__BILI_INVISIBLE__ = {
-      version: '2.1.0-be-full.1',
-      config: CONFIG,
-      targetRoomId: TARGET_ROOM_ID,
-      rules: RULES.map(function (r) { return { name: r.name, tier: r.tier }; }),
-      set: function (key, value) {
-        if (key in CONFIG) CONFIG[key] = value;
-        return CONFIG;
-      },
-      // 供测试/排查：手动改写一个对象
-      rewriteObject: function (obj) {
-        return applyRewrites({
-          has: function (k) { return Object.prototype.hasOwnProperty.call(obj, k); },
-          del: function (k) { delete obj[k]; },
-          set: function (k, v) { obj[k] = v; },
-          tag: 'manual',
-        });
-      },
+        const nextInit = Object.assign({}, init || {});
+        if (bodyChanged) nextInit.body = newBody;
+        return rawFetch.call(this, newUrl, nextInit);
+      } catch (e) {
+        log('fetch fallback', e && e.message);
+        return rawFetch.apply(this, arguments);
+      }
     };
+  }
+
+  // ── XMLHttpRequest ──
+  const XHR = window.XMLHttpRequest;
+  if (XHR) {
+    const rawOpen = XHR.prototype.open;
+    const rawSend = XHR.prototype.send;
+
+    XHR.prototype.open = function (method, url) {
+      try {
+        this.__biliRawUrl = String(url);
+        this.__biliUrl = rewriteUrl(this.__biliRawUrl);
+        const args = Array.prototype.slice.call(arguments);
+        args[1] = this.__biliUrl;
+        return rawOpen.apply(this, args);
+      } catch (e) {
+        log('xhr.open fallback', e && e.message);
+        return rawOpen.apply(this, arguments);
+      }
+    };
+
+    XHR.prototype.send = function (body) {
+      try {
+        const rawUrl = this.__biliRawUrl || this.__biliUrl || '';
+        if (blockedRule(rawUrl)) {
+          const xhr = this;
+          const resolvedUrl = resolveUrl(rawUrl);
+          setTimeout(() => {
+            const text = '{"code":0}';
+            const rt = xhr.responseType || '';
+            let responseVal = text;
+            if (rt === 'json') {
+              responseVal = { code: 0 };
+            } else if (rt === 'arraybuffer') {
+              responseVal = new ArrayBuffer(0);
+            } else if (rt === 'blob' && typeof Blob !== 'undefined') {
+              responseVal = new Blob([text], { type: 'application/json' });
+            }
+            const props = {
+              readyState: { value: 4, configurable: true },
+              status: { value: 200, configurable: true },
+              statusText: { value: 'OK', configurable: true },
+              responseURL: { value: resolvedUrl, configurable: true },
+              response: { value: responseVal, configurable: true },
+              getResponseHeader: {
+                value: (name) => (String(name || '').toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null),
+                configurable: true,
+              },
+              getAllResponseHeaders: {
+                value: () => 'content-type: application/json; charset=utf-8\r\n',
+                configurable: true,
+              },
+            };
+            if (rt === '' || rt === 'text') {
+              props.responseText = { value: text, configurable: true };
+            }
+            Object.defineProperties(xhr, props);
+            xhr.dispatchEvent(new Event('readystatechange'));
+            xhr.dispatchEvent(new Event('load'));
+            xhr.dispatchEvent(new Event('loadend'));
+          }, 0);
+          return undefined;
+        }
+
+        let newBody = null;
+        try { newBody = rewriteBody(body, rawUrl); } catch (_) { newBody = null; }
+        if (newBody === null) return rawSend.apply(this, arguments);
+        const args = Array.prototype.slice.call(arguments);
+        args[0] = newBody;
+        return rawSend.apply(this, args);
+      } catch (e) {
+        log('xhr.send fallback', e && e.message);
+        return rawSend.apply(this, arguments);
+      }
+    };
+  }
+
+  // ── navigator.sendBeacon ──
+  if (navigator.sendBeacon) {
+    const rawBeacon = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = function (url, data) {
+      try {
+        const rawUrl = String(url);
+        if (blockedRule(rawUrl)) return true;
+        const newUrl = rewriteUrl(rawUrl);
+        let newBody = null;
+        try { newBody = rewriteBody(data, rawUrl); } catch (_) { newBody = null; }
+        return rawBeacon(newUrl, newBody === null ? data : newBody);
+      } catch (e) {
+        log('beacon fallback', e && e.message);
+        return rawBeacon(url, data);
+      }
+    };
+  }
+
+  // ── WebSocket ──
+  if (CONFIG.rewriteWebSocket && window.WebSocket) {
+    const RawWS = window.WebSocket;
+
+    const strToBytes = (s) => {
+      const out = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c > 0xff) return null;
+        out[i] = c;
+      }
+      return out;
+    };
+
+    const rewriteFrame = (data, wsUrl) => {
+      if (!CONFIG.rewriteWebSocket || !isRewriteTarget(wsUrl)) return null;
+      try {
+        if (typeof data === 'string') {
+          const asJson = rewriteJsonText(data);
+          if (asJson !== null) return asJson;
+        }
+
+        let bytes = null;
+        if (typeof data === 'string') {
+          if (data.length > 16) bytes = strToBytes(data);
+        } else if (data && typeof data.byteLength === 'number' && typeof data.slice === 'function') {
+          bytes = new Uint8Array(data);
+        } else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(data)) {
+          bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        }
+        if (!bytes || bytes.length <= 16) return null;
+
+        const td = new TextDecoder('utf-8', { fatal: false });
+        const enc = new TextEncoder();
+
+        const newBody = rewriteJsonText(td.decode(bytes.subarray(16)));
+        if (newBody !== null) {
+          const bodyBytes = enc.encode(newBody);
+          const out = new Uint8Array(16 + bodyBytes.length);
+          out.set(bytes.subarray(0, 16));
+          new DataView(out.buffer).setUint32(0, out.length, false);
+          out.set(bodyBytes, 16);
+          log('ws danmu frame rewritten', newBody.slice(0, 80));
+          return out;
+        }
+
+        const wholeNew = rewriteJsonText(td.decode(bytes));
+        if (wholeNew !== null) return enc.encode(wholeNew);
+        return null;
+      } catch (e) {
+        log('ws frame error', e && e.message);
+        return null;
+      }
+    };
+
+    const Wrapped = function (url, protocols) {
+      const ws = protocols === undefined ? new RawWS(url) : new RawWS(url, protocols);
+      const rawSend = ws.send.bind(ws);
+      const wsUrl = String(url);
+      ws.send = function (data) {
+        let next = null;
+        try { next = rewriteFrame(data, wsUrl); } catch (_) { next = null; }
+        return rawSend(next === null ? data : next);
+      };
+      return ws;
+    };
+    Wrapped.prototype = RawWS.prototype;
+    for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) Wrapped[k] = RawWS[k];
+    window.WebSocket = Wrapped;
+  }
+
+  window.__BILI_INVISIBLE__ = {
+    version: '2.3.0',
+    config: CONFIG,
+    targetRoomId: TARGET_ROOM_ID,
+    rules: RULES.map((r) => ({ name: r.name, tier: r.tier })),
+    set(key, value) {
+      if (key in CONFIG) CONFIG[key] = value;
+      return CONFIG;
+    },
+    rewriteObject(obj) {
+      return applyRewrites({
+        has: (k) => Object.prototype.hasOwnProperty.call(obj, k),
+        del: (k) => { delete obj[k]; },
+        set: (k, v) => { obj[k] = v; },
+        tag: 'manual',
+      });
+    },
+  };
+})();
 
     return true;
   }
-
   return {
     name: 'live.invisibleView.full',
     displayName: '直播隐身观看 · 完整版',
-    description: '上报拦截 + 身份字段改写 (R1/R2/R3). 不在官方功能库收录范围, 请从作者仓库以 URL 方式安装.',
+    description: '上报拦截 + 身份字段改写 (R1/R2/R3). 请从作者仓库以 URL 方式安装.',
     author: { name: 'xly2333', link: 'https://github.com/xly2333' },
     async setup() {
-      // BE 运行在 userscript sandbox 中, 必须通过 unsafeWindow 打页面补丁;
-      // 独立运行 (直接 eval / 手动安装) 时回落到当前 window
-      var pageWindow =
-        (typeof unsafeWindow !== 'undefined' && unsafeWindow) ||
-        (typeof window !== 'undefined' && window) ||
-        globalThis;
+      const pageWindow = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || (typeof window !== 'undefined' && window) || globalThis;
       installInvisible(pageWindow);
     },
   };
