@@ -221,15 +221,18 @@ async function run(test) {
   })
   await test('R18 distribution and documentation parity', () => {
     const version = JSON.parse(read('package.json')).version
-    assert.equal(version, '3.0.1')
+    assert.equal(version, '3.0.2')
     assert.equal(JSON.parse(read('package-lock.json')).version, version)
+    assert.equal(JSON.parse(read('package-lock.json')).packages[''].version, version)
     assert.ok(read('CHANGELOG.md').includes('## [' + version + ']'))
     for (const kind of ['panel', 'umd']) assert.equal(plugin(createSandbox(), kind).version, version)
     for (const file of ['README.md', 'README_EN.md', REG + '/index.md', 'docs/CODE-REVIEW.md']) {
       const text = read(file)
-      for (const part of [version, 'AST', 'multipart', 'SPA', '307', '308', 'Request', 'npm ci', 'npm run test:be']) {
+      for (const part of [version, 'AST', 'multipart', 'SPA', '307', '308', 'Request', 'npm ci', 'npm run test:be',
+        'roomEntryAction', 'chat.bilibili.com', 'queue_uuid', 'scene', 'support_ack', 'Unicode']) {
         assert.ok(text.includes(part), file + ' missing ' + part)
       }
+      if (file.startsWith('README')) assert.ok(text.includes('Instant'))
     }
   })
   await test('read-only gate rejects in-memory output drift', async () => {

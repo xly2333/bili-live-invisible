@@ -22,6 +22,7 @@ export const RULES: readonly BlockRule[] = Object.freeze([
   rule('bilivideo-data-log', /^data\.bilivideo\.com$/i),
   rule('live-trace', /^live-trace\.bilibili\.com$/i),
   rule('tracker-conf', live, /^\/xlive\/open-interface\/v2\/tracker\//i),
+  rule('room-entry-action', api, /^\/xlive\/web-room\/v1\/index\/roomEntryAction(?:\/|$)/i),
   rule('rum-collect', /^rumt-zh\.com$/i, /^\/collect\//i),
   rule('hdslb-log', /(?:^|\.)hdslb\.com$/i, /\/log\//i),
   rule('x-report-beacon', api, /^\/xlive\/rdata-interface\/v1\/(?:[^/]+\/)*report(?:\/|$)/i, 'high-risk'),

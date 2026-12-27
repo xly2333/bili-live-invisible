@@ -168,6 +168,13 @@ async function run(test, modules) {
     }
   }
   await test('real BE component entry, unload, reload and liveUrls', async () => {
+    for (const href of [live, blanc, live + '?test=1', blanc + '/extra', live + 'abc',
+      'https://live.bilibili.com/blanc/', 'https://live.bilibili.com/list/42',
+      'http://live.bilibili.com/42', 'https://live.bilibili.com.example.org/42', video]) {
+      const { sb, load } = environment(modules, fresh(), href)
+      const urls = load(320)
+      assert.equal(Boolean(user(sb)), urls.matchCurrentPage(urls.liveUrls), href)
+    }
     for (const href of [live, blanc, video, 'https://live.bilibili.com/']) {
       const { sb, page, load, original, listeners } = environment(modules, fresh(), href)
       const c = component(sb, {

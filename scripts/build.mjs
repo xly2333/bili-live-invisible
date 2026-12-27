@@ -11,6 +11,11 @@ export function compile(contents) {
 }
 
 export function buildTargets() {
+  const { version } = JSON.parse(read('package.json'))
+  const lock = JSON.parse(read('package-lock.json'))
+  if (lock.version !== version || lock.packages[''].version !== version) {
+    throw Error('Lockfile version mismatch, expected ' + version)
+  }
   const outputs = bundles(read, true)
   for (const file of fs.readdirSync(path.join(ROOT, 'src'))) {
     if (file.endsWith('.ts')) outputs.set(REG + '/' + file, read('src/' + file))

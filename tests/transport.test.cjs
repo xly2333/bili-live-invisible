@@ -26,7 +26,7 @@ async function migration(origin, hits) {
   // Preserve the reviewed HEAD as the comparison point after the next release.
   const old = execFileSync('git', ['show', '555d7ee:' + files.user], { cwd: ROOT, encoding: 'utf8' })
   assert.match(old, /@version\s+3\.0\.0/)
-  assert.match(read(files.user), /@version\s+3\.0\.1/)
+  assert.equal(/@version\s+(\S+)/.exec(read(files.user))?.[1], JSON.parse(read('package.json')).version)
   for (const legacy of [false, true]) {
     const sb = createSandbox({ fetch }), p = sb.sandbox
     const original = refs(p)
@@ -157,7 +157,7 @@ async function snapshots(origin, hits) {
 }
 
 async function run(test) {
-  await test('R01 HEAD 555d7ee retries twice vs four 3.0.1 clients once', () => observe(migration))
+  await test('R01 legacy 555d7ee retries twice vs four current clients once', () => observe(migration))
   for (const concurrent of [false, true]) {
     await test('R02 reuse, failure and override / ' + (concurrent ? 'parallel' : 'serial'),
       () => observe((origin, hits) => uses(origin, hits, concurrent)))

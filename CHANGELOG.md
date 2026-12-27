@@ -2,6 +2,13 @@
 
 本文件记录仓库的真实发布演进，严格对应 Git 提交历史与当前发布版本，不包含草稿备注或未核实的历史文件。
 
+## [3.0.2] - 2026-12-27
+
+- 四端支持 `chat.bilibili.com` 下的单级地区弹幕节点，仍限定 WS(S) 和 `/sub`。文本鉴权新增 `queue_uuid`、`scene` 和 `support_ack`，与未压缩 `op=7` 二进制单帧一样将 `uid` 归零。
+- 新增默认统计规则 `room-entry-action`，拦截直播 API 的 `roomEntryAction` 进房上报。Fetch 和 XHR 模拟 `{"code":0}`，`sendBeacon` 返回 `true`。关闭 `blockAnalytics` 或 `enabled` 可放行。
+- JSON 键名按 Unicode 转义解码后匹配，逐个替换同一对象内的重复目标值，保留无关数字和原始排版。
+- 新增四端脱敏回归和观看接口放行对照。中英文安装说明补充 Tampermonkey 即时（Instant）注入建议。
+
 ## [3.0.1] - 2026-12-26
 
 - 四端共用可恢复的页面控制器。升级前请移除旧版脚本、插件及组件，升级后刷新已打开的直播页，避免混装旧版的断连重试。

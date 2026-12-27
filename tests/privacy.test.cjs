@@ -99,6 +99,8 @@ async function run(test) {
       for (const type of ['application/json', 'application/ld+json']) {
         await send('room_id=12', type, value => assert.equal(value, 'room_id=12'), false)
         await send('{"room_id":12}', type, value => assert.equal(JSON.parse(value).room_id, 34))
+        await send('{"r\\u006fom_id":12,"room_id":34}', type,
+          value => assert.equal(value, '{"r\\u006fom_id":34,"room_id":34}'))
       }
       for (const prefix of ['field name', 'field name=x', '?field name=x', 'a+b', 'a%20b']) {
         for (const type of [undefined, 'application/x-www-form-urlencoded; charset=UTF-8']) {

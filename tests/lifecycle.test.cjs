@@ -294,7 +294,7 @@ async function run(test) {
       const sb = createSandbox(), p = sb.sandbox, base = refs(p)
       const panel = plugin(sb, 'panel')
       let calls = 0
-      const foreign = { version: '3.0.1', active: true, acquire() { calls++ } }
+      const foreign = { version: panel.version, active: true, acquire() { calls++ } }
       if (mode === 'proto') {
         Object.setPrototypeOf(p, Object.create(Object.getPrototypeOf(p), { [shared]: { value: foreign } }))
         const handle = panel.setup()

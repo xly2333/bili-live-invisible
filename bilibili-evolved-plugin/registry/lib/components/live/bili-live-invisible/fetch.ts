@@ -25,7 +25,7 @@ function snapshot(init?: Init, req?: Request): Init {
 // available text body. Never wait for another turn of the producer or drain it.
 async function availableText(req: Request): Promise<string | undefined> {
   const reader = req.clone().body!.getReader()
-  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   // Allow the clone's tee and cross-realm promises to settle, without a timer
   // (background tabs can throttle timers for seconds).
   const deadline = (async () => {
@@ -38,7 +38,11 @@ async function availableText(req: Request): Promise<string | undefined> {
     for (let i = 0; i < 8; i++) {
       const chunk = await Promise.race([reader.read(), deadline])
       if (!chunk) return
-      if (chunk.done) return text + decoder.decode()
+      if (chunk.done) {
+        text += decoder.decode()
+        // Keep the original JSON prefix, but exclude a BOM from the first form key.
+        return /^\s*[[{]/.test(text) ? text : text.replace(/^\uFEFF/, '')
+      }
       size += chunk.value.byteLength
       if (size > 65536) return
       text += decoder.decode(chunk.value, { stream: true })

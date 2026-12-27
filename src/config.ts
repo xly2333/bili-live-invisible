@@ -46,7 +46,7 @@ export interface HostLike {
   __BILI_INVISIBLE_EARLY__?: boolean
 }
 
-export const VERSION = '3.0.1'
+export const VERSION = '3.0.2'
 
 export const DEFAULT_CONFIG: Readonly<InvisibleConfig> = Object.freeze({
   enabled: true,

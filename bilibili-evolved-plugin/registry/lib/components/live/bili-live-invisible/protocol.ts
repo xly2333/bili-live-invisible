@@ -12,6 +12,7 @@ export interface DanmakuHeader {
 type ParamStore = URLSearchParams | FormData
 
 const WS_AUTH_KEYS = ['roomid', 'group', 'key', 'buvid', 'protover'] as const
+const WS_TEXT_KEYS = ['uid', 'platform', 'type', 'clientver', 'queue_uuid', 'scene', 'support_ack', ...WS_AUTH_KEYS]
 const ROOM_KEYS = ['room_id', 'roomid'] as const
 const JSON_KEYS = [...ROOM_KEYS, 'group', 'uid'] as const
 const hasOwn = (o: Record<string, unknown>, k: string): boolean => Object.hasOwn(o, k)
@@ -57,32 +58,34 @@ function rewriteStore(store: ParamStore, cfg: InvisibleConfig): boolean {
   return changed
 }
 
+function payloadValue(
+  obj: Record<string, unknown>,
+  key: string,
+  value: unknown,
+  cfg: InvisibleConfig,
+  isWs: boolean,
+): unknown {
+  const auth = cfg.rewriteRoomAuth && hasOwn(obj, 'group')
+  if (key === 'uid' && (auth || (isWs && cfg.anonymizeWsAuth && WS_AUTH_KEYS.some(k => hasOwn(obj, k))))) return 0
+  if (key === 'group' && auth) return ''
+  if (cfg.rewriteRoomId && cfg.maskRoomId && (key === 'room_id' || key === 'roomid')) {
+    return typeof value === 'number' ? Number(cfg.maskRoomId) : cfg.maskRoomId
+  }
+  return value
+}
+
 export function rewritePayloadObject(
   obj: Record<string, unknown>,
   cfg: InvisibleConfig,
   isWs: boolean,
 ): boolean {
   let changed = false
-  const needWsUid = isWs && cfg.anonymizeWsAuth && WS_AUTH_KEYS.some(k => hasOwn(obj, k))
-  const needAuth = cfg.rewriteRoomAuth && hasOwn(obj, 'group')
-  if ((needWsUid || needAuth) && hasOwn(obj, 'uid') && obj.uid !== 0) {
-    obj.uid = 0
-    changed = true
-  }
-  if (needAuth && obj.group !== '') {
-    obj.group = ''
-    changed = true
-  }
-  if (cfg.rewriteRoomId && cfg.maskRoomId) {
-    for (const k of ROOM_KEYS) {
-      if (!hasOwn(obj, k)) {
-        continue
-      }
-      const next = typeof obj[k] === 'number' ? Number(cfg.maskRoomId) : cfg.maskRoomId
-      if (obj[k] !== next) {
-        obj[k] = next
-        changed = true
-      }
+  for (const key of JSON_KEYS) {
+    if (!hasOwn(obj, key)) continue
+    const next = payloadValue(obj, key, obj[key], cfg, isWs)
+    if (obj[key] !== next) {
+      obj[key] = next
+      changed = true
     }
   }
   return changed
@@ -113,8 +116,6 @@ export function rewriteUrlParams(
 // Only the first result permits a different parser to inspect the same text.
 type TextResult = string | null | undefined
 
-type JsonPart = [string, number, number]
-
 function stringEnd(text: string, pos: number): number {
   for (let i = pos + 1; i < text.length; i++) {
     if (text[i] === '\\') i++
@@ -129,12 +130,20 @@ function skipSpace(text: string, pos: number): number {
 }
 
 function valueEnd(text: string, pos: number): number {
-  while (pos < text.length && !/[,}]/.test(text[pos])) pos++
+  // The enclosing JSON is valid. Only delimiters outside this value end the slice.
+  let depth = 0
+  for (; pos < text.length; pos++) {
+    const c = text[pos]
+    if (!depth && (c === ',' || c === '}')) break
+    if (c === '"') pos = stringEnd(text, pos) - 1
+    else if (c === '{' || c === '[') depth++
+    else if (c === '}' || c === ']') depth--
+  }
+  while (text[pos - 1] <= ' ') pos--
   return pos
 }
 
-function jsonParts(text: string, array: boolean): JsonPart[][] {
-  const parts: JsonPart[][] = []
+function* jsonParts(text: string, array: boolean): Generator<[number, string, number, number]> {
   const target = array ? 2 : 1
   let depth = 0, index = -1
   for (let i = 0; i < text.length; i++) {
@@ -144,12 +153,11 @@ function jsonParts(text: string, array: boolean): JsonPart[][] {
       let pos = skipSpace(text, end)
       if (depth === target && text[pos] === ':') {
         pos = skipSpace(text, pos + 1)
-        const key = text.slice(i + 1, end - 1)
+        const rawKey = text.slice(i, end)
+        const key = rawKey.includes('\\u') ? JSON.parse(rawKey) : rawKey.slice(1, -1)
         if (JSON_KEYS.includes(key as typeof JSON_KEYS[number])) {
-          const finish = text[pos] === '"' ? stringEnd(text, pos) : valueEnd(text, pos)
-          let last = finish
-          while (text[last - 1] <= ' ') last--
-          parts[index].push([key, pos, last])
+          const finish = valueEnd(text, pos)
+          yield [index, key, pos, finish]
           i = finish - 1
           continue
         }
@@ -157,37 +165,28 @@ function jsonParts(text: string, array: boolean): JsonPart[][] {
       i = end - 1
     } else if (c === '{' || c === '[') {
       depth++
-      if (c === '{' && depth === target) parts[++index] = []
+      if (c === '{' && depth === target) index++
     } else if (c === '}' || c === ']') depth--
   }
-  return parts
 }
 
 function rewriteJsonText(text: string, cfg: InvisibleConfig, isWs: boolean): TextResult {
   if (!/^\s*[[{]/.test(text)) return
-  const core = text.trim()
   let parsed: unknown
-  try { parsed = JSON.parse(core) } catch { return }
+  try { parsed = JSON.parse(text.trim()) } catch { return }
   const items = (Array.isArray(parsed) ? parsed : [parsed]).filter(item =>
     item && typeof item === 'object' && !Array.isArray(item)) as Record<string, unknown>[]
-  const objects = jsonParts(core, Array.isArray(parsed))
-  const replacements: [number, number, string][] = []
-  for (let i = 0; i < items.length && i < objects.length; i++) {
-    const item = items[i], parts = objects[i], old: Record<string, unknown> = {}
-    for (const key of JSON_KEYS) if (hasOwn(item, key)) old[key] = item[key]
-    if (!rewritePayloadObject(item, cfg, isWs)) continue
-    for (const key of JSON_KEYS) if (old[key] !== item[key]) {
-      for (let j = parts.length - 1; j >= 0; j--) if (parts[j][0] === key) {
-        replacements.push([parts[j][1], parts[j][2], JSON.stringify(item[key])])
-        break
-      }
-    }
+  // JSON.parse retains only the last duplicate. Use the object for context
+  // and each original slice for the actual value and its type.
+  let out = '', start = 0
+  for (const [index, key, pos, end] of jsonParts(text, Array.isArray(parsed))) {
+    const value = JSON.parse(text.slice(pos, end))
+    const next = payloadValue(items[index], key, value, cfg, isWs)
+    if (next === value) continue
+    out += text.slice(start, pos) + JSON.stringify(next)
+    start = end
   }
-  if (!replacements.length) return null
-  replacements.sort((a, b) => b[0] - a[0])
-  let out = core
-  for (const part of replacements) out = out.slice(0, part[0]) + part[2] + out.slice(part[1])
-  return text.slice(0, text.length - text.trimStart().length) + out + text.slice(text.trimEnd().length)
+  return start ? out + text.slice(start) : null
 }
 
 export function rewriteText(text: string, cfg: InvisibleConfig, host: HostLike, type = ''): TextResult {
@@ -270,7 +269,9 @@ function rewriteFrame(
   if (hdr.protoVer !== 0 && hdr.protoVer !== 1) {
     return null
   }
-  const text = new (host.TextDecoder || TextDecoder)('utf-8', { fatal: true }).decode(bytes.subarray(16))
+  // Keep any UTF-8 signature in the original bytes outside the value slices.
+  const decoder = new (host.TextDecoder || TextDecoder)('utf-8', { fatal: true, ignoreBOM: true })
+  const text = decoder.decode(bytes.subarray(16))
   const next = rewriteJsonText(text, cfg, true)
   if (next == null) {
     return null
@@ -294,7 +295,7 @@ export function rewriteWsData(
 ): string | Uint8Array | null {
   if (!cfg.enabled || !cfg.anonymizeWsAuth) return null
   const url = new (host.URL || URL)(wsUrl, host.location?.href)
-  if (!/^wss?:$/.test(url.protocol) || !/^(?:broadcastlv|broadcast)\.chat\.bilibili\.com$/.test(url.hostname) ||
+  if (!/^wss?:$/.test(url.protocol) || !/^[a-z0-9-]+\.chat\.bilibili\.com$/i.test(url.hostname) ||
       url.pathname !== '/sub') return null
   if (typeof host.Blob !== 'undefined' && data instanceof host.Blob) {
     return null
@@ -302,9 +303,9 @@ export function rewriteWsData(
   if (typeof data === 'string') {
     if (/^\s*[[{]/.test(data)) {
       // Unframed messages have no operation code. Require a danmaku endpoint and auth shape.
-      const obj = JSON.parse(data)
+      const obj = JSON.parse(data.replace(/^\uFEFF/, ''))
       if (!obj || !hasOwn(obj, 'uid') || !hasOwn(obj, 'roomid') ||
-          !Object.keys(obj).every(k => ['uid', 'platform', 'type', 'clientver', ...WS_AUTH_KEYS].includes(k))) {
+          !Object.keys(obj).every(k => WS_TEXT_KEYS.includes(k))) {
         return null
       }
       const next = rewriteJsonText(data, cfg, true)

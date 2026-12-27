@@ -43,13 +43,14 @@ async function flushXhr(xhr, ticks = 5) {
 
 async function main(beModules) {
   // 1. UserScript analytics rules & high-risk tiering
-  await test('01 analytics: block all 6 default rules', async () => {
+  await test('01 analytics: block all 7 default rules', async () => {
     const { sandbox } = loadUserScript()
     const urls = [
       'https://data.bilibili.com/log/web',
       'https://data.bilivideo.com/v1/log',
       'https://live-trace.bilibili.com/x/trace',
       'https://api.live.bilibili.com/xlive/open-interface/v2/tracker/conf',
+      'https://api.live.bilibili.com/xlive/web-room/v1/index/roomEntryAction',
       'https://rumt-zh.com/collect/api',
       'https://s1.hdslb.com/bfs/static/log/report',
     ]
@@ -58,7 +59,7 @@ async function main(beModules) {
       assert.equal(res.status, 200)
       assert.deepEqual(await res.json(), { code: 0 })
     }
-    assert.equal(sandbox.__BILI_INVISIBLE__.getStats().blockedFetch, 6)
+    assert.equal(sandbox.__BILI_INVISIBLE__.getStats().blockedFetch, urls.length)
   })
 
   await test('02 analytics: protocol-relative & relative URLs normalized', async () => {
@@ -349,7 +350,7 @@ async function main(beModules) {
     require('./fixtures.cjs').user(ctx)
     assert.equal(sandbox.__BILI_INVISIBLE_EARLY__, true)
     const api = sandbox.__BILI_INVISIBLE__
-    assert.equal(api.version, '3.0.1')
+    assert.equal(api.version, '3.0.2')
     for (const k of ['getConfig', 'set', 'getStats', 'rules', 'reload', 'uninstall']) {
       assert.ok(k in api)
     }
@@ -386,7 +387,7 @@ async function main(beModules) {
   })
 
   for (const suite of ['network', 'coexist', 'fetch-native', 'xhr-reentrant', 'boundaries',
-    'transport', 'lifecycle', 'privacy', 'build-contract']) {
+    'transport', 'lifecycle', 'privacy', 'live-room', 'build-contract']) {
     await require('./' + suite + '.test.cjs').run(test)
   }
 
