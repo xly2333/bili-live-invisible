@@ -1,0 +1,14 @@
+{
+  "name": "bili-live-invisible",
+  "version": "3.0.1",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check",
+    "test": "node tests/rewrite.test.cjs",
+    "test:be": "node tests/real-be.cjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

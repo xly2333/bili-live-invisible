@@ -33,7 +33,6 @@ async function runBeAndAdversarialTests({
   makeDanmakuFrame,
   decodeDanmakuFrame,
   SRC_NAMES,
-  BANNED,
 }) {
   // 5. All 3 Bilibili-Evolved artifacts
   await test('21 be-umd: setup, late-load warn once, block/ws, uninstall', async () => {
@@ -61,7 +60,7 @@ async function runBeAndAdversarialTests({
     assert.equal(decodeDanmakuFrame(ws.__sent[0]).json.uid, 0)
   })
 
-  await test('23 be-component: index.ts metadata, byte parity & gates', () => {
+  await test('23 be-component: index.ts metadata, byte parity & gates', async () => {
     const regBase = 'bilibili-evolved-plugin/registry/lib/components/live/bili-live-invisible'
     const idx = readRel(`${regBase}/index.ts`)
     for (const token of [
@@ -78,31 +77,9 @@ async function runBeAndAdversarialTests({
     for (const n of SRC_NAMES) {
       assert.ok(readBuf(`src/${n}.ts`).equals(readBuf(`${regBase}/${n}.ts`)), `mismatch ${n}.ts`)
     }
-    const targets = [
-      'bili-live-invisible.user.js',
-      'bilibili-evolved/live.invisibleView.full.js',
-      'bilibili-evolved-plugin/installable/bili-live-invisible.be-plugin.js',
-      `${regBase}/index.ts`,
-      `${regBase}/interceptor.ts`,
-      ...SRC_NAMES.map((n) => `${regBase}/${n}.ts`),
-      'README.md',
-      'README_EN.md',
-      'CHANGELOG.md',
-      'docs/CODE-REVIEW.md',
-      `${regBase}/index.md`,
-      'tests/sandbox.cjs',
-      'tests/rewrite.test.cjs',
-      'tests/be.test.cjs',
-    ]
-    for (const rel of targets) {
-      const buf = readBuf(rel)
-      assert.ok(buf.byteLength < 20480, `${rel} >= 20480 B`)
-      assert.ok(!(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf), `${rel} BOM`)
-      assert.ok(!buf.includes(0x0d), `${rel} CRLF`)
-      const txt = buf.toString('utf8')
-      const hit = BANNED.find((w) => txt.includes(w))
-      assert.equal(hit, undefined, `${rel} banned word ${hit}`)
-    }
+    const { verify } = await import('../scripts/gates.mjs')
+    const { buildTargets } = await import('../scripts/build.mjs')
+    verify(buildTargets(), false)
   })
 
   // 6. Adversarial bug-hunt regressions
@@ -139,7 +116,7 @@ async function runBeAndAdversarialTests({
     assert.equal(passthrough.status, 200)
   })
 
-  await test('26 xhr abort race: no load/loadend after abort()', async () => {
+  await test('26 xhr abort race: abort and loadend once, no load', async () => {
     const { sandbox } = loadUserScript()
     const xhr = new sandbox.XMLHttpRequest()
     let loadFired = 0
@@ -155,7 +132,7 @@ async function runBeAndAdversarialTests({
     xhr.abort()
     await flushXhr(xhr, 8)
     assert.equal(loadFired, 0)
-    assert.equal(loadEndFired, 0)
+    assert.equal(loadEndFired, 1)
     assert.equal(xhr.readyState, 0)
   })
 
@@ -221,32 +198,18 @@ async function runBeAndAdversarialTests({
     assert.equal(seen[seen.length - 1].input, plain)
     api.set('rewriteRoomId', true)
     api.set('maskRoomId', '77777')
-    const lockedStream = { locked: true, getReader: () => { throw new Error('no read') } }
-    const lockedReq = new sandbox.Request(
-      'https://api.live.bilibili.com/room?room_id=1000',
-      { method: 'POST', body: lockedStream },
-    )
-    await sandbox.fetch(lockedReq)
-    assert.equal(seen[seen.length - 1].input, lockedReq)
-    const readableStream = {
-      locked: false,
-      getReader() {
-        let done = false
-        return {
-          async read() {
-            if (done) return { done: true, value: undefined }
-            done = true
-            return { done: false, value: new TextEncoder().encode('uid=5&group=g') }
-          },
-        }
-      },
-    }
-    const streamReq = new sandbox.Request(
-      'https://api.live.bilibili.com/stream?room_id=1000',
-      { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: readableStream },
-    )
+    const lockedReq = new Request('https://api.live.bilibili.com/room?room_id=1000', {
+      method: 'POST', body: 'text',
+    })
+    const reader = lockedReq.body.getReader()
+    await assert.rejects(sandbox.fetch(lockedReq), TypeError)
+    reader.releaseLock()
+    const streamReq = new Request('https://api.live.bilibili.com/stream?room_id=1000', {
+      method: 'POST', duplex: 'half', body: new ReadableStream({ start(ctrl) { ctrl.close() } }),
+    })
     await sandbox.fetch(streamReq)
-    assert.ok(seen[seen.length - 1].input.url.includes('room_id=77777'))
+    assert.equal(seen.at(-1).input, streamReq)
+    assert.equal(seen.at(-1).init, undefined)
     api.set('rewriteRoomAuth', true)
     await sandbox.fetch('https://api.live.bilibili.com/plain-text', {
       method: 'POST',

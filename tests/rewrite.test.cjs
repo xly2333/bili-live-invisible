@@ -7,19 +7,11 @@ const {
   createSandbox,
   makeDanmakuFrame,
   decodeDanmakuFrame,
-  FakeFormData,
 } = require('./sandbox.cjs')
 const { runBeAndAdversarialTests } = require('./be.test.cjs')
 
 const ROOT = path.resolve(__dirname, '..')
-const SRC_NAMES = ['config', 'rules', 'protocol', 'channels', 'runtime']
-const BANNED = [
-  ['access', 'key'].join('_'),
-  ['is', 'anchor'].join('_'),
-  ['273', '022'].join(''),
-  ['daxue', 'soutijiang'].join(''),
-  ['not', 'mock', 'enter', 'effect'].join('_'),
-]
+const SRC_NAMES = fs.readdirSync(path.join(ROOT, 'src')).map(name => path.basename(name, '.ts'))
 
 const readRel = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n')
 const readBuf = (rel) => fs.readFileSync(path.join(ROOT, rel))
@@ -38,7 +30,7 @@ async function test(name, fn) {
 
 function loadUserScript(opts = {}) {
   const sb = createSandbox(opts)
-  sb.runScript(readRel('bili-live-invisible.user.js'), 'bili-live-invisible.user.js')
+  require('./fixtures.cjs').user(sb)
   return sb
 }
 
@@ -49,7 +41,7 @@ async function flushXhr(xhr, ticks = 5) {
   }
 }
 
-async function main() {
+async function main(beModules) {
   // 1. UserScript analytics rules & high-risk tiering
   await test('01 analytics: block all 6 default rules', async () => {
     const { sandbox } = loadUserScript()
@@ -115,7 +107,7 @@ async function main() {
   await test('06 ws: ArrayBuffer op=7 auth frame anonymized', () => {
     const { sandbox } = loadUserScript()
     const ws = new sandbox.WebSocket('wss://broadcastlv.chat.bilibili.com/sub')
-    const frame = makeDanmakuFrame({ uid: 12345, roomid: 1000, key: 'abc' }, { protoVer: 1, op: 7, seq: 9 })
+    const frame = makeDanmakuFrame({ uid: 12345, roomid: 1000 }, { protoVer: 1, op: 7, seq: 9 })
     ws.send(frame.buffer)
     const decoded = decodeDanmakuFrame(ws.__sent[0])
     assert.equal(decoded.headerLen, 16)
@@ -236,44 +228,47 @@ async function main() {
     assert.equal(seen[1].init.body, 'uid=0&group=')
     const usp = new URLSearchParams('uid=9&group=g1')
     await sandbox.fetch('https://api.live.bilibili.com/c', { method: 'POST', body: usp })
-    assert.equal(usp.get('uid'), '0')
-    assert.equal(usp.get('group'), '')
-    const fd = new FakeFormData()
+    assert.equal(usp.toString(), 'uid=9&group=g1')
+    assert.equal(seen[2].init.body.toString(), 'uid=0&group=')
+    const fd = new FormData()
     fd.set('uid', '9')
     fd.set('group', 'g1')
     await sandbox.fetch('https://api.live.bilibili.com/d', { method: 'POST', body: fd })
-    assert.equal(fd.get('uid'), '0')
-    assert.equal(fd.get('group'), '')
+    assert.equal(fd.get('uid'), '9')
+    assert.equal(fd.get('group'), 'g1')
+    assert.equal(seen[3].init.body.get('uid'), '0')
+    assert.equal(seen[3].init.body.get('group'), '')
     const reqJson = new sandbox.Request('https://api.live.bilibili.com/e', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uid: 9, group: 'g1' }),
     })
     await sandbox.fetch(reqJson)
-    assert.deepEqual(JSON.parse(seen[4].input.body), { uid: 0, group: '' })
+    assert.deepEqual(await new Request(seen[4].input, seen[4].init).json(), { uid: 0, group: '' })
     const reqForm = new sandbox.Request('https://api.live.bilibili.com/f', {
       method: 'POST',
       headers: { 'CONTENT-TYPE': 'application/x-www-form-urlencoded' },
       body: 'uid=9&group=g1',
     })
     await sandbox.fetch(reqForm)
-    assert.equal(seen[5].input.body, 'uid=0&group=')
+    assert.equal(await new Request(seen[5].input, seen[5].init).text(), 'uid=0&group=')
   })
 
   await test('16 http: Request preserves signal/keepalive, init.body override & binary fallback', async () => {
     const { sandbox, seen } = loadUserScript()
     sandbox.__BILI_INVISIBLE__.set('rewriteRoomAuth', true)
-    const sig = { aborted: false }
+    const controller = new AbortController()
     const req = new sandbox.Request('https://api.live.bilibili.com/g', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uid: 1, group: 'g' }),
-      signal: sig,
+      signal: controller.signal,
       keepalive: true,
     })
     await sandbox.fetch(req)
-    assert.equal(seen[0].input.signal, sig)
-    assert.equal(seen[0].input.keepalive, true)
+    const sent = new Request(seen[0].input, seen[0].init)
+    assert.equal(sent.keepalive, true)
+    assert.equal(sent.signal.aborted, false)
     await sandbox.fetch(req, { body: JSON.stringify({ uid: 2, group: 'g2' }) })
     assert.deepEqual(JSON.parse(seen[1].init.body), { uid: 0, group: '' })
     const binReq = new sandbox.Request('https://api.live.bilibili.com/h', {
@@ -282,6 +277,8 @@ async function main() {
     })
     await sandbox.fetch(binReq)
     assert.equal(seen[2].input, binReq)
+    controller.abort()
+    assert.equal(sent.signal.aborted, true)
   })
 
   await test('17 http: rewriteRoomId + maskRoomId for bili only', async () => {
@@ -318,7 +315,7 @@ async function main() {
       xhr.open('GET', 'https://data.bilibili.com/log/xhr')
       xhr.send()
       await flushXhr(xhr)
-      assert.deepEqual(states, [2, 3, 4])
+      assert.deepEqual(states, [1, 2, 3, 4])
       assert.equal(xhr.status, 200)
       assert.equal(xhr.getResponseHeader('Content-Type'), 'application/json; charset=utf-8')
       assert.equal(xhr.responseURL, 'https://data.bilibili.com/log/xhr')
@@ -327,7 +324,7 @@ async function main() {
         assert.equal(xhr.response && xhr.response.code, 0)
         assert.deepEqual({ ...xhr.response }, { code: 0 })
       }
-      if (rt === 'arraybuffer') assert.equal(xhr.response.byteLength, 0)
+      if (rt === 'arraybuffer') assert.equal(new TextDecoder().decode(xhr.response), '{"code":0}')
       if (rt === 'blob') assert.equal(xhr.response instanceof sandbox.Blob, true)
     }
     assert.equal(sandbox.__BILI_INVISIBLE__.getStats().blockedXhr, 5)
@@ -349,10 +346,10 @@ async function main() {
     const origBeacon = sandbox.navigator.sendBeacon
     const origWs = sandbox.WebSocket
     const origOpen = sandbox.XMLHttpRequest.prototype.open
-    ctx.runScript(readRel('bili-live-invisible.user.js'), 'bili-live-invisible.user.js')
+    require('./fixtures.cjs').user(ctx)
     assert.equal(sandbox.__BILI_INVISIBLE_EARLY__, true)
     const api = sandbox.__BILI_INVISIBLE__
-    assert.equal(api.version, '3.0.0')
+    assert.equal(api.version, '3.0.1')
     for (const k of ['getConfig', 'set', 'getStats', 'rules', 'reload', 'uninstall']) {
       assert.ok(k in api)
     }
@@ -386,16 +383,28 @@ async function main() {
     makeDanmakuFrame,
     decodeDanmakuFrame,
     SRC_NAMES,
-    BANNED,
   })
 
+  for (const suite of ['network', 'coexist', 'fetch-native', 'xhr-reentrant', 'boundaries',
+    'transport', 'lifecycle', 'privacy', 'build-contract']) {
+    await require('./' + suite + '.test.cjs').run(test)
+  }
+
+  await runContracts(beModules)
   const passed = results.filter((r) => r.ok).length
   const failed = results.length - passed
   console.log(`\nSummary: ${passed} passed, ${failed} failed, ${results.length} total`)
   if (failed > 0) process.exit(1)
 }
 
-main().catch((err) => {
+async function runContracts(modules, report = console.log) {
+  const contract = require('./be-contract.test.cjs')
+  if (modules) return contract.run(test, modules)
+  await contract.run(name => report('SKIP ' + name + ' (BE 2.12.0 modules not supplied, run npm run test:be)'))
+}
+
+module.exports = { main, runContracts }
+if (require.main === module) main(process.argv[2] ? JSON.parse(fs.readFileSync(process.argv[2], 'utf8')) : null).catch((err) => {
   console.error(err)
   process.exit(1)
 })

@@ -1,148 +1,165 @@
 import type { HostLike, InvisibleConfig, InvisibleStats } from './config'
 import { VERSION, createStats, isValidConfigValue, normalizeConfig } from './config'
 import type { ChannelContext } from './channels'
-import { patchBeacon, patchFetch, patchWebSocket, patchXhr } from './channels'
+import { drain, patchBeacon, patchWebSocket, replace } from './channels'
+import { patchFetch } from './fetch'
+import { patchXhr } from './xhr'
 import type { RuleTier } from './rules'
 import { RULES } from './rules'
 
 export interface InvisiblePublicApi {
-  version: string
-  getConfig: () => InvisibleConfig
+  readonly version: string
+  readonly legacyConflict: boolean
+  getConfig: () => Readonly<InvisibleConfig>
   set: (key: keyof InvisibleConfig, value: unknown) => boolean
-  getStats: () => InvisibleStats
-  rules: Array<{ name: string; tier: RuleTier }>
-  reload: (nextConfig?: Partial<InvisibleConfig>) => void
+  setConfig: (next: Partial<InvisibleConfig>) => boolean
+  getStats: () => Readonly<InvisibleStats>
+  readonly rules: readonly Readonly<{ name: string; tier: RuleTier }>[]
+  reload: (next?: Partial<InvisibleConfig>) => void
   uninstall: () => void
 }
 
-export interface ControllerOptions {
-  earlyMark?: boolean
-  source?: 'userscript' | 'be-umd' | 'be-plugin' | 'be-component'
-}
-
-interface InternalController {
+export type Source = 'userscript' | 'be-umd' | 'be-plugin' | 'be-component'
+export interface Installation {
   api: InvisiblePublicApi
-  config: InvisibleConfig
-  stats: InvisibleStats
-  active: boolean
-  unpatchers: Array<() => void>
+  uninstall: () => void
 }
 
-const controllers = new WeakMap<object, InternalController>()
+const shared = Symbol.for('bili-live-invisible.controller.v3')
+const publicKey = '__BILI_INVISIBLE__'
+const standalone = Symbol.for('bili-live-invisible.userscript.v3')
 
-export function resolveHostWindow(win?: unknown): HostLike {
-  if (win && typeof win === 'object') {
-    return win as HostLike
-  }
-  return typeof globalThis !== 'undefined' ? (globalThis as unknown as HostLike) : {}
+// Same room prefix as BE 2.12 liveUrls. Userscript match patterns cannot express digits.
+export function inLiveRoom(host: HostLike): boolean {
+  return /^https:\/\/live\.bilibili\.com\/(?:blanc\/)?\d+/.test(host.location?.href ?? '')
 }
 
-export function installInvisible(
-  win?: unknown,
-  initialConfig?: Partial<InvisibleConfig>,
-  options?: ControllerOptions,
-): InvisiblePublicApi | null {
-  const host = resolveHostWindow(win)
-  if (options?.earlyMark) {
-    host.__BILI_INVISIBLE_EARLY__ = true
+export function installInvisible(host: HostLike, source: Source): Installation | undefined {
+  if (!inLiveRoom(host)) return
+  function warn(message = '直播隐身控制器冲突，请移除旧版独立脚本和旧插件并刷新页面。') {
+    try { host.console?.warn?.(message) } catch { /* Host logging is optional. */ }
   }
-  const existing = controllers.get(host)
-  if (existing?.active) {
-    existing.config = normalizeConfig({ ...existing.config, ...initialConfig })
-    host.__BILI_INVISIBLE__ = existing.api
-    return existing.api
-  }
-  const config = normalizeConfig(initialConfig)
-  const stats = createStats()
-  const unpatchers: Array<() => void> = []
-  const controller: InternalController = {
-    api: {} as InvisiblePublicApi,
-    config,
-    stats,
-    active: true,
-    unpatchers,
-  }
-  const readyState = host.document?.readyState
-  if (
-    !options?.earlyMark &&
-    config.notifyLateLoad &&
-    !host.__BILI_INVISIBLE_EARLY__ &&
-    (readyState === 'interactive' || readyState === 'complete')
-  ) {
-    host.console?.warn?.(
-      '[bili-live-invisible] Installed after document ready; early analytics calls may have fired.',
-    )
-  }
-  const ctx: ChannelContext = {
-    host,
-    getConfig: () => controller.config,
-    isActive: () => controller.active,
-    stats,
-    log: (...args: unknown[]) => {
-      if (controller.config.debug) {
-        host.console?.log?.('[bili-live-invisible]', ...args)
-      }
-    },
-    recordRule: (name: string) => {
-      stats.matchedRules[name] = (stats.matchedRules[name] ?? 0) + 1
-    },
-  }
-  for (const cleanup of [patchFetch(ctx), patchXhr(ctx), patchBeacon(ctx), patchWebSocket(ctx)]) {
-    if (cleanup) {
-      unpatchers.push(cleanup)
-    }
-  }
-  const api: InvisiblePublicApi = {
-    version: VERSION,
-    getConfig: () => ({ ...controller.config }),
-    set: (key, value) => {
-      if (!isValidConfigValue(key, value)) {
-        return false
-      }
-      if (key === 'maskRoomId') {
-        controller.config.maskRoomId = value as string
-      } else {
-        controller.config[key] = value as boolean
-      }
-      return true
-    },
-    getStats: () => ({ ...stats, matchedRules: { ...stats.matchedRules } }),
-    rules: RULES.map(r => ({ name: r.name, tier: r.tier })),
-    reload: nextConfig => {
-      controller.config = normalizeConfig({ ...controller.config, ...nextConfig })
-    },
-    uninstall: () => {
-      if (!controller.active) {
+  const desc = Object.getOwnPropertyDescriptor(host, shared)
+  const published = Object.getOwnPropertyDescriptor(host, publicKey)?.value
+  const existing = desc ? desc.value : published && Object.getOwnPropertyDescriptor(published, shared)?.value
+  if (desc || existing) {
+    try {
+      if (existing?.version === VERSION && existing.active === true &&
+          typeof existing.acquire === 'function') {
+        const handle = existing.acquire(source, host)
+        if (handle?.api && typeof handle.uninstall === 'function') return handle
+        warn()
         return
       }
-      controller.active = false
-      while (unpatchers.length > 0) {
-        unpatchers.pop()?.()
+      if (desc?.configurable && existing?.active === false) {
+        Reflect.deleteProperty(host, shared)
+      } else {
+        warn()
+        return
       }
-      controllers.delete(host)
-      delete host.__BILI_INVISIBLE__
+    } catch {
+      warn()
+      return
+    }
+  }
+
+  const legacyConflict = ['__BILI_INVISIBLE__', '__BILI_INVISIBLE_EARLY__',
+    '__BILI_INVISIBLE_INSTALLED__', 'biliLiveInvisible'].some(key =>
+    Boolean(Object.getOwnPropertyDescriptor(host, key)?.value))
+  if (legacyConflict) {
+    warn()
+    if (Object.getOwnPropertyDescriptor(host, '__BILI_INVISIBLE__')?.configurable === false ||
+        Object.getOwnPropertyDescriptor(host, '__BILI_INVISIBLE_EARLY__')?.configurable === false) return
+  }
+
+  const consumers = new Set<symbol>()
+  let active = false
+  const marker: Pick<ChannelContext, 'undo'> = { undo: [] }
+  let hadStandalone = false
+  let config = normalizeConfig()
+  const stats = createStats()
+  const ctx: ChannelContext = {
+    host, stats, undo: [],
+    enabled: () => active && config.enabled && inLiveRoom(host),
+    inRoom: () => active && inLiveRoom(host),
+    getConfig: () => config,
+  }
+
+  function setConfig(next: Partial<InvisibleConfig>): boolean {
+    if (!active || !next || typeof next !== 'object') return false
+    const values = { ...config }
+    for (const key of Reflect.ownKeys(next)) {
+      if (typeof key !== 'string' || !Object.hasOwn(values, key)) return false
+      const value = Object.getOwnPropertyDescriptor(next, key)?.value
+      if (!isValidConfigValue(key as keyof InvisibleConfig, value)) return false
+      Reflect.set(values, key, value)
+    }
+    config = values
+    return true
+  }
+
+  function release(id: symbol) {
+    if (!consumers.delete(id)) return
+    if (id === standalone) drain(marker.undo)
+    if (consumers.size) return
+    active = false
+    drain(ctx.undo)
+  }
+
+  const controller = Object.freeze({ version: VERSION, get active() { return active }, acquire })
+  const api = Object.freeze<InvisiblePublicApi & { [shared]: typeof controller }>({
+    [shared]: controller,
+    version: VERSION,
+    legacyConflict,
+    getConfig: () => Object.freeze({ ...config }),
+    getStats: () => Object.freeze({ ...stats, matchedRules: Object.freeze({ ...stats.matchedRules }) }),
+    rules: Object.freeze(RULES.map(({ name, tier }) => Object.freeze({ name, tier }))),
+    set: (key, value) => isValidConfigValue(key, value) && setConfig({ [key]: value }),
+    setConfig,
+    reload: next => {
+      if (active) restore()
+      if (next) setConfig(next)
     },
-  }
-  controller.api = api
-  controllers.set(host, controller)
-  host.__BILI_INVISIBLE__ = api
-  return api
-}
+    uninstall: () => {
+      if (hadStandalone) release(standalone)
+      else if (consumers.size === 1) consumers.forEach(release)
+    },
+  })
 
-export function reloadInvisible(
-  win?: unknown,
-  nextConfig?: Partial<InvisibleConfig>,
-  options?: ControllerOptions,
-): InvisiblePublicApi | null {
-  const host = resolveHostWindow(win)
-  const existing = controllers.get(host)
-  if (existing?.active) {
-    existing.api.reload(nextConfig)
-    return existing.api
+  function restore() {
+    if (!Object.hasOwn(host, shared)) replace(ctx, host, shared, controller, true)
+    if (!Object.hasOwn(host, publicKey)) replace(ctx, host, publicKey, api, true)
   }
-  return installInvisible(host, nextConfig, options)
-}
 
-export function uninstallInvisible(win?: unknown): void {
-  controllers.get(resolveHostWindow(win))?.api.uninstall()
+  function acquire(kind: Source, page = host): Installation | undefined {
+    if (!active || page !== host) return
+    restore()
+    const id = kind === 'userscript' ? standalone : Symbol(kind)
+    if (id === standalone && !consumers.has(id)) {
+      replace(marker, host, '__BILI_INVISIBLE_EARLY__', true, true)
+      hadStandalone = true
+    }
+    consumers.add(id)
+    return { api, uninstall: () => release(id) }
+  }
+
+  try {
+    patchFetch(ctx)
+    patchXhr(ctx)
+    patchBeacon(ctx)
+    patchWebSocket(ctx)
+    replace(ctx, host, shared, controller, true)
+    replace(ctx, host, publicKey, api, true)
+    active = true
+    const handle = acquire(source)
+    if (!hadStandalone && config.notifyLateLoad && ['interactive', 'complete'].includes(host.document?.readyState ?? '')) {
+      warn('[bili-live-invisible] Installed after document ready. Early calls may have fired.')
+    }
+    return handle
+  } catch (error) {
+    active = false
+    drain(marker.undo)
+    drain(ctx.undo)
+    throw error
+  }
 }

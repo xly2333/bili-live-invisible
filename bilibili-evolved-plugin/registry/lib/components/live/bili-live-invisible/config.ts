@@ -24,6 +24,8 @@ export interface HostLike {
   location?: { href?: string }
   document?: { readyState?: string }
   console?: { warn?: (...args: unknown[]) => void; log?: (...args: unknown[]) => void }
+  Event?: typeof Event
+  DOMException?: typeof DOMException
   fetch?: typeof fetch
   XMLHttpRequest?: typeof XMLHttpRequest
   navigator?: { sendBeacon?: Navigator['sendBeacon'] }
@@ -44,7 +46,7 @@ export interface HostLike {
   __BILI_INVISIBLE_EARLY__?: boolean
 }
 
-export const VERSION = '3.0.0'
+export const VERSION = '3.0.1'
 
 export const DEFAULT_CONFIG: Readonly<InvisibleConfig> = Object.freeze({
   enabled: true,
@@ -58,11 +60,12 @@ export const DEFAULT_CONFIG: Readonly<InvisibleConfig> = Object.freeze({
   notifyLateLoad: true,
 })
 
-const MASK_ROOM_RE = /^\d+$/
+const MASK_ROOM_RE = /^\d{1,16}$/
 
 export function isValidConfigValue(key: keyof InvisibleConfig, value: unknown): boolean {
+  if (typeof key !== 'string' || !Object.hasOwn(DEFAULT_CONFIG, key)) return false
   if (key === 'maskRoomId') {
-    return typeof value === 'string' && (value === '' || MASK_ROOM_RE.test(value))
+    return typeof value === 'string' && (value === '' || (MASK_ROOM_RE.test(value) && Number.isSafeInteger(Number(value))))
   }
   return typeof value === 'boolean'
 }
@@ -73,7 +76,7 @@ export function normalizeConfig(input?: Partial<InvisibleConfig>): InvisibleConf
     return base
   }
   for (const key of Object.keys(DEFAULT_CONFIG) as Array<keyof InvisibleConfig>) {
-    const val = input[key]
+    const val = Object.getOwnPropertyDescriptor(input, key)?.value
     if (isValidConfigValue(key, val)) {
       if (key === 'maskRoomId') {
         base.maskRoomId = val as string

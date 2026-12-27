@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true
+  },
+  "include": [
+    "src/**/*.ts",
+    "bilibili-evolved-plugin/registry/lib/components/live/bili-live-invisible/**/*.ts",
+    "scripts/be-host.d.ts"
+  ]
+}
