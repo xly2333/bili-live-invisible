@@ -2,12 +2,14 @@
 
 const assert = require('assert');
 const path = require('path');
+const vm = require('vm');
 
 const scriptPath = path.resolve(__dirname, '..', 'bili-live-invisible.user.js');
 const globalFetchBeforeRequire = globalThis.fetch;
 
 const {
   normalizeUrl,
+  rewriteRequestUrl,
   shouldBlockUrl,
   isDanmakuWsUrl,
   rewriteWsAuthFrame,
@@ -66,10 +68,22 @@ function buildFrame({ op = 7, hdrLen = 16, ver = 1, seq = 1, payloadObj, tailByt
     assert.strictEqual(shouldBlockUrl('//api.live.bilibili.com/xlive/web-room/v1/index/roomEntryAction', BASE), true);
     assert.strictEqual(shouldBlockUrl('/xlive/web-room/v1/index/roomEntryAction', BASE), true);
     assert.strictEqual(shouldBlockUrl('https://live-trace.bilibili.com/x25Kn/E', BASE), true);
+    assert.strictEqual(shouldBlockUrl('https://api.live.bilibili.com/xlive/rdata-interface/v1/heartbeat/mobileHeartBeat', BASE), true);
+    assert.strictEqual(shouldBlockUrl('https://api.live.bilibili.com/xlive/rdata-interface/v1/foo/report', BASE), true);
+    assert.strictEqual(shouldBlockUrl('https://api.live.bilibili.com/xlive/open-interface/v1/dm/message_ack?room_id=1024', BASE), true);
+    assert.strictEqual(shouldBlockUrl('https://api.live.bilibili.com/xlive/web-room/v1/dM/MsgReport', BASE), true);
     assert.strictEqual(shouldBlockUrl('https://data.bilibili.com/v2/log/web?a=1', BASE), true);
     assert.strictEqual(shouldBlockUrl('https://s1.hdslb.com/bfs/static/log/report', BASE), true);
     assert.strictEqual(shouldBlockUrl('blob:https://live.bilibili.com/uuid-1', BASE), false);
     assert.strictEqual(normalizeUrl('/xlive/open-interface/v2/tracker/conf', BASE), 'https://live.bilibili.com/xlive/open-interface/v2/tracker/conf');
+    assert.strictEqual(
+      rewriteRequestUrl('https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=22014628&from=0&not_mock_enter_effect=1', BASE),
+      'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=273022&from=0&not_mock_enter_effect=1'
+    );
+    assert.strictEqual(
+      rewriteRequestUrl('https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=22014628', BASE),
+      null
+    );
   });
 
   await test('URL 放行边界与 WS 匹配', () => {
@@ -110,6 +124,15 @@ function buildFrame({ op = 7, hdrLen = 16, ver = 1, seq = 1, payloadObj, tailByt
     const ext = buildFrame({ op: 7, hdrLen: 24, payloadObj: { uid: 888, roomid: 1024 } });
     const outExt = rewriteWsAuthFrame(ext);
     assert.strictEqual(JSON.parse(Buffer.from(outExt.subarray(24)).toString('utf8')).uid, 0);
+
+    // 跨 Realm ArrayBuffer（模拟沙箱与页面主世界分离）必须正常改写且返回 ArrayBuffer
+    const crossAb = vm.runInNewContext(
+      '(bytes => { const ab = new ArrayBuffer(bytes.length); new Uint8Array(ab).set(bytes); return ab; })'
+    )(f1);
+    assert.strictEqual(crossAb instanceof ArrayBuffer, false);
+    const outCross = rewriteWsAuthFrame(crossAb);
+    assert.strictEqual(Object.prototype.toString.call(outCross), '[object ArrayBuffer]');
+    assert.strictEqual(JSON.parse(Buffer.from(new Uint8Array(outCross).subarray(16)).toString('utf8')).uid, 0);
   });
 
   await test('WS 非目标帧透传与畸形包回退', () => {
@@ -197,7 +220,11 @@ function buildFrame({ op = 7, hdrLen = 16, ver = 1, seq = 1, payloadObj, tailByt
 
     const okRes = await fakeWin.fetch('https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=1024');
     assert.strictEqual(await okRes.text(), 'real');
-    assert.strictEqual(calls.filter((c) => c.ch === 'fetch').length, 1);
+    const uiRes = await fakeWin.fetch('https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=1024&not_mock_enter_effect=1');
+    assert.strictEqual(await uiRes.text(), 'real');
+    const fetchCalls = calls.filter((c) => c.ch === 'fetch');
+    assert.strictEqual(fetchCalls.length, 2);
+    assert.strictEqual(fetchCalls[1].url, 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=273022&not_mock_enter_effect=1');
 
     const xhr = new fakeWin.XMLHttpRequest();
     xhr.responseType = 'arraybuffer';
@@ -217,7 +244,7 @@ function buildFrame({ op = 7, hdrLen = 16, ver = 1, seq = 1, payloadObj, tailByt
     xhr.send();
     const xhrCalls = calls.filter((c) => c.ch === 'xhr');
     assert.strictEqual(xhrCalls.length, 1);
-    assert.strictEqual(xhrCalls[0].url, 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=1024');
+    assert.strictEqual(xhrCalls[0].url, 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=273022');
 
     // 二次被拦复用（json / blob）+ open/abort 竞态取消挂起假响应
     xhr.responseType = 'json';

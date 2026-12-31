@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Bilibili Live 隐身观看",
-  "version": "2.4.2",
+  "version": "2.4.3",
   "description": "隐身观看 B 站直播，屏蔽进房、心跳与埋点上报，并将弹幕鉴权 uid 设为 0。",
   "minimum_chrome_version": "111",
   "permissions": [

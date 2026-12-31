@@ -1,30 +1,33 @@
 // ==UserScript==
 // @name         Bilibili Live 隐身观看（含身份字段改写）
 // @namespace    local.bili.live.invisible
-// @version      2.4.2
-// @description  屏蔽进房/心跳/埋点 + 改写弹幕 WebSocket op=7 鉴权帧 uid=0
+// @version      2.4.3
+// @description  屏蔽进房/心跳/埋点 + getInfoByUser 房号脱敏 + 弹幕 WS op=7 uid=0
 // @author       xly2333
 // @license      MIT
 // @match        https://live.bilibili.com/*
 // @run-at       document-start
-// @grant        unsafeWindow
+// @grant        none
 // ==/UserScript==
 
 (function () {
   'use strict';
 
   const GUARD = Symbol.for('bili.live.invisible.v241');
+  const MOCK_ROOM_ID = '273022';
   const STATIC_RE =
     /\.(?:js|css|png|jpe?g|gif|webp|svg|ico|ttf|woff2?|eot|svga|mp4|m4s|m3u8|wasm|map)(?:[?#]|$)/i;
   const WS_SUB_RE =
     /^wss?:\/\/[a-z0-9.-]*\.chat\.bilibili\.com(?::\d+)?\/sub(?:[?#]|$)/i;
+  const BILI_HOST_RE = /(?:^|\.)bilibili\.com$/i;
+  const USER_INFO_PATH_RE = /^\/xlive\/(?:web|app)-room\/v\d+\/index\/getInfoByUser(?:\/|$)/i;
 
   const BLOCK_RES = [
     /^https?:\/\/(?:api\.live|live)\.bilibili\.com\/xlive\/web-room\/v1\/index\/roomEntryAction(?:[?#]|$)/i,
     /^https?:\/\/live-trace\.bilibili\.com\//i,
-    /^https?:\/\/(?:api\.live|live)\.bilibili\.com\/(?:xlive\/data-interface\/v\d+\/heartbeat\/|User\/userOnlineHeart(?:[?#]|$))/i,
-    /^https?:\/\/(?:api\.live|live)\.bilibili\.com\/xlive\/open-interface\/v2\/tracker\//i,
-    /^https?:\/\/(?:api\.live|live)\.bilibili\.com\/(?:xlive\/web-room\/v\d+\/(?:index\/)?report|msg\/v\d+\/msg\/report)(?:[?#]|$)/i,
+    /^https?:\/\/(?:api\.live|live)\.bilibili\.com\/.*\/(?:heart[_/-]?beat|userOnlineHeart)(?:[/?#]|$)/i,
+    /^https?:\/\/(?:api\.live|live)\.bilibili\.com\/xlive\/open-interface\/v\d+\/(?:tracker\/|dm\/message_ack(?:[?#]|$))/i,
+    /^https?:\/\/(?:api\.live|live)\.bilibili\.com\/.*(?:\/report(?:[/?#]|$)|MsgReport)/i,
     /^https?:\/\/data\.bilibili\.com\//i,
     /^https?:\/\/data\.bilivideo\.com\//i,
     /^https?:\/\/rumt-zh\.com\/collect\//i,
@@ -53,7 +56,7 @@
   function normalizeUrl(raw, base) {
     if (raw == null) return '';
     const s =
-      typeof URL !== 'undefined' && raw instanceof URL
+      typeof raw === 'object' && typeof raw.href === 'string'
         ? raw.href
         : typeof raw === 'object' && typeof raw.url === 'string'
           ? raw.url
@@ -63,6 +66,22 @@
       return new URL(s, base || baseHref()).href;
     } catch (_) {
       return s;
+    }
+  }
+
+  function rewriteRequestUrl(raw, base) {
+    const u = normalizeUrl(raw, base);
+    if (!u) return null;
+    try {
+      const parsed = new URL(u);
+      if (!BILI_HOST_RE.test(parsed.hostname)) return null;
+      const sp = parsed.searchParams;
+      const isUserInfo = USER_INFO_PATH_RE.test(parsed.pathname) || sp.has('not_mock_enter_effect');
+      if (!isUserInfo || !sp.has('room_id') || sp.get('room_id') === MOCK_ROOM_ID) return null;
+      sp.set('room_id', MOCK_ROOM_ID);
+      return parsed.href;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -80,9 +99,16 @@
   }
 
   function toView(data) {
-    if (data instanceof ArrayBuffer) return { view: new Uint8Array(data), isAB: true };
+    if (!data || typeof data !== 'object') return null;
     if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(data)) {
       return { view: new Uint8Array(data.buffer, data.byteOffset, data.byteLength), isAB: false };
+    }
+    const tag = Object.prototype.toString.call(data);
+    if (
+      tag === '[object ArrayBuffer]' ||
+      (typeof data.byteLength === 'number' && typeof data.slice === 'function' && !('buffer' in data))
+    ) {
+      return { view: new Uint8Array(data), isAB: true };
     }
     return null;
   }
@@ -187,10 +213,22 @@
     if (typeof win.fetch === 'function') {
       const rawFetch = win.fetch;
       const ResponseCtor = win.Response || (typeof Response !== 'undefined' ? Response : null);
-      win.fetch = function (input) {
+      const RequestCtor = win.Request || (typeof Request !== 'undefined' ? Request : null);
+      win.fetch = function (input, init) {
         try {
-          if (shouldBlockUrl(input, baseHref(win.location))) {
+          const base = baseHref(win.location);
+          if (shouldBlockUrl(input, base)) {
             return Promise.resolve(okResponse(ResponseCtor));
+          }
+          const rewritten = rewriteRequestUrl(input, base);
+          if (rewritten) {
+            const nextInput =
+              typeof input === 'object' && input && typeof input.url === 'string' && typeof RequestCtor === 'function'
+                ? new RequestCtor(rewritten, input)
+                : rewritten;
+            const args = Array.prototype.slice.call(arguments);
+            args[0] = nextInput;
+            return rawFetch.apply(this, args);
           }
         } catch (_) {}
         return rawFetch.apply(this, arguments);
@@ -213,7 +251,15 @@
         XHR.prototype.open = function (method, url) {
           cancelPending(this);
           clearFakeXhr(this);
-          this.__biliUrl = url == null ? '' : String(url);
+          const rawStr = url == null ? '' : String(url);
+          const rewritten = rewriteRequestUrl(rawStr, baseHref(win.location));
+          const finalUrl = rewritten || rawStr;
+          this.__biliUrl = finalUrl;
+          if (rewritten) {
+            const args = Array.prototype.slice.call(arguments);
+            args[1] = finalUrl;
+            return rawOpen.apply(this, args);
+          }
           return rawOpen.apply(this, arguments);
         };
       }
@@ -311,7 +357,7 @@
 
   const isCommonJs = typeof module !== 'undefined' && module && module.exports;
   if (isCommonJs) {
-    module.exports = { normalizeUrl, shouldBlockUrl, isDanmakuWsUrl, rewriteWsAuthFrame, install };
+    module.exports = { normalizeUrl, rewriteRequestUrl, shouldBlockUrl, isDanmakuWsUrl, rewriteWsAuthFrame, install };
   } else {
     install(resolveWin());
   }
