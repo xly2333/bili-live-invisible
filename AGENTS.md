@@ -1,6 +1,6 @@
 # AGENTS.md
 
-B 站直播网页端隐身观看单文件油猴脚本（`bili-live-invisible.user.js`）：屏蔽进房/心跳/埋点，改写弹幕 WebSocket `op=7` 鉴权帧 `uid=0`。
+B 站直播网页端隐身观看工具：同时作为单文件油猴脚本（`bili-live-invisible.user.js`）与 Manifest V3 独立浏览器扩展（`manifest.json` + `background.js`，直接复用同一份脚本，零代码重复）。
 
 ## 项目特有的坑
 - **禁止改动 `@name` / `@namespace`**：必须保持 `Bilibili Live 隐身观看（含身份字段改写）` 与 `local.bili.live.invisible`，否则会破坏已装篡改猴脚本的原地升级。
@@ -12,4 +12,4 @@ B 站直播网页端隐身观看单文件油猴脚本（`bili-live-invisible.use
 ## 改前与提交规矩
 - 写新函数、新规则前，先搜项目里有没有现成的，同一条规则只留一处。
 - 提交被 `.git/hooks/pre-commit`（单文件 > 20 KB / ~5,000 token）拒了，照报错按功能拆文件再提交，严禁绕过。
-- 改完后必跑 `node --check bili-live-invisible.user.js` 与 `node tests/rewrite.test.cjs`，并保持无 BOM UTF-8 + 纯 LF。
+- 改完后必跑 `node --check bili-live-invisible.user.js`、`node --check background.js`、`node tests/rewrite.test.cjs` 与 `node tests/extension.test.cjs`，并保持无 BOM UTF-8 + 纯 LF。

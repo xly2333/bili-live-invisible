@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live 隐身观看（含身份字段改写）
 // @namespace    local.bili.live.invisible
-// @version      2.4.1
+// @version      2.4.2
 // @description  屏蔽进房/心跳/埋点 + 改写弹幕 WebSocket op=7 鉴权帧 uid=0
 // @author       xly2333
 // @license      MIT
@@ -201,11 +201,26 @@
     if (XHR && XHR.prototype) {
       const rawOpen = XHR.prototype.open;
       const rawSend = XHR.prototype.send;
+      const rawAbort = XHR.prototype.abort;
+      const cancelPending = (xhr) => {
+        xhr.__biliSeq = (xhr.__biliSeq || 0) + 1;
+        if (xhr.__biliTimer != null && typeof clearTimeout === 'function') {
+          clearTimeout(xhr.__biliTimer);
+          xhr.__biliTimer = null;
+        }
+      };
       if (typeof rawOpen === 'function') {
         XHR.prototype.open = function (method, url) {
+          cancelPending(this);
           clearFakeXhr(this);
           this.__biliUrl = url == null ? '' : String(url);
           return rawOpen.apply(this, arguments);
+        };
+      }
+      if (typeof rawAbort === 'function') {
+        XHR.prototype.abort = function () {
+          cancelPending(this);
+          return rawAbort.apply(this, arguments);
         };
       }
       if (typeof rawSend === 'function') {
@@ -214,11 +229,14 @@
             const raw = this.__biliUrl || '';
             if (shouldBlockUrl(raw, baseHref(win.location))) {
               const xhr = this;
+              const seq = xhr.__biliSeq || 0;
               const resolved = normalizeUrl(raw, baseHref(win.location));
               const EventCtor = win.Event || (typeof Event !== 'undefined' ? Event : null);
               const BlobCtor = win.Blob || (typeof Blob !== 'undefined' ? Blob : null);
               const AB = win.ArrayBuffer || (typeof ArrayBuffer !== 'undefined' ? ArrayBuffer : null);
               const finish = () => {
+                xhr.__biliTimer = null;
+                if ((xhr.__biliSeq || 0) !== seq) return;
                 const text = '{"code":0}';
                 const rt = xhr.responseType || '';
                 const resp =
@@ -253,7 +271,7 @@
                 fireXhrEvent(xhr, EventCtor, 'load', 'onload');
                 fireXhrEvent(xhr, EventCtor, 'loadend', 'onloadend');
               };
-              if (typeof setTimeout === 'function') setTimeout(finish, 0);
+              if (typeof setTimeout === 'function') xhr.__biliTimer = setTimeout(finish, 0);
               else finish();
               return undefined;
             }

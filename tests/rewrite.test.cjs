@@ -144,8 +144,9 @@ function buildFrame({ op = 7, hdrLen = 16, ver = 1, seq = 1, payloadObj, tailByt
         this.responseType = '';
         this._listeners = {};
       }
-      open(method, url) { this._method = method; this._url = url; }
+      open(method, url) { this._method = method; this._url = url; this._aborted = false; }
       send(body) { calls.push({ ch: 'xhr', url: this._url, body }); }
+      abort() { this._aborted = true; }
       addEventListener(type, fn) { (this._listeners[type] = this._listeners[type] || []).push(fn); }
       dispatchEvent(ev) {
         const handler = this['on' + ev.type];
@@ -153,8 +154,10 @@ function buildFrame({ op = 7, hdrLen = 16, ver = 1, seq = 1, payloadObj, tailByt
         for (const fn of (this._listeners[ev.type] || [])) fn.call(this, ev);
       }
     }
-    FakeXHR.prototype.status = 599;
-    FakeXHR.prototype.responseText = 'proto-sentinel';
+    Object.defineProperties(FakeXHR.prototype, {
+      status: { get() { return 599; }, configurable: true },
+      responseText: { get() { return 'proto-sentinel'; }, configurable: true },
+    });
     class FakeWS {
       constructor(url) { this.url = url; this.sent = []; }
       send(data) { this.sent.push(data); }
@@ -207,12 +210,41 @@ function buildFrame({ op = 7, hdrLen = 16, ver = 1, seq = 1, payloadObj, tailByt
     assert(xhr.response instanceof ArrayBuffer);
 
     xhr.open('GET', 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=1024');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(xhr, 'status'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(xhr, 'responseText'), false);
     assert.strictEqual(xhr.status, 599);
     assert.strictEqual(xhr.responseText, 'proto-sentinel');
     xhr.send();
     const xhrCalls = calls.filter((c) => c.ch === 'xhr');
     assert.strictEqual(xhrCalls.length, 1);
     assert.strictEqual(xhrCalls[0].url, 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=1024');
+
+    // 二次被拦复用（json / blob）+ open/abort 竞态取消挂起假响应
+    xhr.responseType = 'json';
+    xhr.open('POST', 'https://data.bilibili.com/v2/log/web');
+    xhr.send('{}');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(onloadCount, 2);
+    assert.deepStrictEqual(xhr.response, { code: 0 });
+
+    xhr.responseType = 'blob';
+    xhr.open('POST', 'https://data.bilibili.com/v2/log/web');
+    xhr.send('{}');
+    xhr.open('GET', 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=2048');
+    xhr.send();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(onloadCount, 2);
+    assert.strictEqual(xhr.status, 599);
+
+    const xhrAbort = new fakeWin.XMLHttpRequest();
+    let abortOnload = 0;
+    xhrAbort.onload = () => { abortOnload += 1; };
+    xhrAbort.open('POST', 'https://live-trace.bilibili.com/x25Kn/E');
+    xhrAbort.send('{}');
+    xhrAbort.abort();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(abortOnload, 0);
+    assert.strictEqual(xhrAbort._aborted, true);
 
     assert.strictEqual(fakeWin.navigator.sendBeacon('https://data.bilibili.com/v2/log/web', 'x'), true);
     assert.strictEqual(fakeWin.navigator.sendBeacon('https://api.live.bilibili.com/safe', 'x'), false);
